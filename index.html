@@ -949,6 +949,21 @@
         </div>
         <input id="roadmap-per-day" type="range" min="5" max="50" step="1" value="5" oninput="previewRoadmap()" class="w-full accent-[#a8c7fa]" />
       </div>
+      <div class="grid grid-cols-2 gap-3">
+        <div>
+          <label class="text-xs text-[#9aa0a6] block mb-1">Từ luyện bài tập / ngày</label>
+          <input id="roadmap-practice-per-day" type="number" min="0" max="100" value="10" class="w-full bg-black/40 border border-white/10 rounded-lg px-3 py-2 text-sm" />
+        </div>
+        <div>
+          <label class="text-xs text-[#9aa0a6] block mb-1">Từ đọc lướt / ngày</label>
+          <input id="roadmap-skim-per-day" type="number" min="0" max="100" value="5" class="w-full bg-black/40 border border-white/10 rounded-lg px-3 py-2 text-sm" />
+        </div>
+      </div>
+      <div>
+        <label class="text-xs text-[#9aa0a6] block mb-1">Chu kỳ ôn tập (ngày, cách nhau bằng dấu phẩy)</label>
+        <input id="roadmap-intervals" type="text" value="1, 3, 7, 14, 30" placeholder="1, 3, 7, 14, 30" class="w-full bg-black/40 border border-white/10 rounded-lg px-3 py-2 text-sm" />
+        <p class="text-[11px] text-[#9aa0a6] mt-1">Sau mỗi lần luyện tập hoàn thành, từ sẽ chuyển sang mốc ôn tiếp theo.</p>
+      </div>
       <div id="roadmap-preview" class="space-y-2 max-h-72 overflow-y-auto pr-1"></div>
       <button type="button" onclick="saveRoadmapSetting()" class="w-full py-2.5 rounded-xl bg-[#a8c7fa] text-[#062e6f] font-semibold text-sm hover:opacity-90 cursor-pointer">Áp dụng lộ trình này</button>
     </div>
@@ -1820,6 +1835,8 @@ gemini: AIza..." class="w-full bg-black/40 border border-white/10 rounded-lg px-
     let currentView = 'home';
     let activeDeckId = null;
     let activeTab = 'overview';
+    let roadmapSelectedOffset = 0;
+    let overviewSearchTimer = null;
     let sortBy = 'addedAt';
     let openLevel1 = {};
     let openLevel2 = {};
@@ -2571,6 +2588,7 @@ gemini: AIza..." class="w-full bg-black/40 border border-white/10 rounded-lg px-
       overviewSearch = '';
       currentView = 'deck';
       activeDeckId = id;
+      roadmapSelectedOffset = 0;
       activeTab = tab;
       const deck = state.decks.find(d => d.id === id);
       if (deck) {
@@ -4616,6 +4634,10 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
         </div>
       `;
     }
+    function scheduleOverviewListUpdate() {
+      if (overviewSearchTimer) clearTimeout(overviewSearchTimer);
+      overviewSearchTimer = setTimeout(() => { overviewSearchTimer = null; updateOverviewListOnly(); }, 180);
+    }
     function updateOverviewListOnly() {
       const deck = getActiveDeck();
       if (!deck) return;
@@ -4896,10 +4918,124 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
     window.addEventListener('scroll', updateScrollFab, { passive: true });
     window.addEventListener('resize', updateScrollFab, { passive: true });
 
+    // ================= SMART ROADMAP & SPACED REPETITION =================
+    function shiftRoadmapDate(iso, days) {
+      const [y, m, d] = (iso || getLocalTodayIso()).split('-').map(Number);
+      const date = new Date(y, m - 1, d + days);
+      return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+    }
+    function getRoadmapSettings(deck) {
+      if (!deck.roadmapSettings || typeof deck.roadmapSettings !== 'object') {
+        deck.roadmapSettings = {
+          newPerDay: Math.max(1, Number(deck.perDay) || 5),
+          practicePerDay: 10,
+          skimPerDay: 5,
+          intervals: [1, 3, 7, 14, 30]
+        };
+      }
+      const cfg = deck.roadmapSettings;
+      cfg.newPerDay = Math.max(1, Math.min(50, Number(cfg.newPerDay) || Number(deck.perDay) || 5));
+      cfg.practicePerDay = Math.max(0, Math.min(100, Number(cfg.practicePerDay ?? 10)));
+      cfg.skimPerDay = Math.max(0, Math.min(100, Number(cfg.skimPerDay ?? 5)));
+      if (!Array.isArray(cfg.intervals) || !cfg.intervals.length) cfg.intervals = [1, 3, 7, 14, 30];
+      cfg.intervals = cfg.intervals.map(n => Math.max(1, Math.min(365, Number(n) || 1))).slice(0, 12);
+      return cfg;
+    }
+    function getRoadmapTasks(deck, offset = 0) {
+      const cfg = getRoadmapSettings(deck);
+      const today = getLocalTodayIso();
+      const targetDate = shiftRoadmapDate(today, offset);
+      const words = state.words.filter(w => w.deckId === deck.id);
+      const learned = words.filter(w => !!w.roadmapLearnedAt);
+      const unlearned = words.filter(w => !w.roadmapLearnedAt)
+        .sort((a, b) => String(a.addedAt || '').localeCompare(String(b.addedAt || '')) || String(a.term || '').localeCompare(String(b.term || '')));
+      const newWords = unlearned.slice(offset * cfg.newPerDay, (offset + 1) * cfg.newPerDay);
+      const practiceWords = learned
+        .filter(w => {
+          const due = w.roadmapNextReviewAt || shiftRoadmapDate(w.roadmapLearnedAt, cfg.intervals[0]);
+          return due <= targetDate;
+        })
+        .sort((a, b) => String(a.roadmapNextReviewAt || '').localeCompare(String(b.roadmapNextReviewAt || '')))
+        .slice(0, cfg.practicePerDay);
+      const practiceIds = new Set(practiceWords.map(w => w.id));
+      const skimWords = learned
+        .filter(w => !practiceIds.has(w.id) && (!w.roadmapLastSkimAt || w.roadmapLastSkimAt < targetDate))
+        .sort((a, b) => String(a.roadmapLastSkimAt || a.roadmapLearnedAt || '').localeCompare(String(b.roadmapLastSkimAt || b.roadmapLearnedAt || '')))
+        .slice(0, cfg.skimPerDay);
+      return { targetDate, words, learned, unlearned, newWords, practiceWords, skimWords, cfg };
+    }
+    function roadmapTaskCard(title, subtitle, words, category, deckId, targetDate, tint) {
+      const colors = tint === 'new'
+        ? 'border-[#a8c7fa]/30 bg-[#a8c7fa]/[0.07]'
+        : tint === 'practice'
+          ? 'border-amber-400/25 bg-amber-500/[0.06]'
+          : 'border-emerald-400/25 bg-emerald-500/[0.06]';
+      const preview = words.slice(0, 8).map(w => `<div class="flex items-center justify-between gap-3 py-1.5 border-b border-white/5 last:border-0"><span class="text-xs text-[#e3e3e3]">${escHtml(w.term || 'Chưa có từ')}</span><span class="text-[11px] text-[#9aa0a6] text-right">${escHtml(w.meaning || '')}</span></div>`).join('');
+      const action = words.length
+        ? `<button type="button" onclick="completeRoadmapTask('${escJs(deckId)}','${category}','${targetDate}')" class="mt-3 w-full py-2 rounded-lg ${tint === 'new' ? 'bg-[#a8c7fa] text-[#062e6f]' : tint === 'practice' ? 'bg-amber-400/20 text-amber-100 border border-amber-300/25' : 'bg-emerald-400/15 text-emerald-100 border border-emerald-300/25'} text-xs font-semibold hover:opacity-90 cursor-pointer">✓ Hoàn thành ${words.length} từ</button>`
+        : `<div class="mt-3 text-[11px] text-[#8b929b]">Chưa có từ trong nhóm này.</div>`;
+      return `<section class="rounded-xl border ${colors} p-3.5 min-w-0"><div class="flex items-start justify-between gap-2"><div><div class="text-sm font-semibold text-[#e3e3e3]">${title}</div><div class="text-[11px] text-[#9aa0a6] mt-0.5">${subtitle}</div></div><span class="text-lg font-bold tabular-nums">${words.length}</span></div>${preview ? `<div class="mt-2">${preview}</div>` : ''}${words.length > 8 ? `<div class="text-[10px] text-[#9aa0a6] mt-1">Hiển thị 8/${words.length} từ đầu tiên.</div>` : ''}${action}</section>`;
+    }
+    function renderRoadmapDashboard(deck) {
+      const data = getRoadmapTasks(deck, roadmapSelectedOffset);
+      const today = getLocalTodayIso();
+      const total = data.words.length;
+      const progress = total ? Math.round((data.learned.length / total) * 100) : 0;
+      const dayButtons = Array.from({ length: 7 }, (_, i) => {
+        const date = shiftRoadmapDate(today, i);
+        const selected = i === roadmapSelectedOffset;
+        return `<button type="button" onclick="roadmapSelectedOffset=${i}; render()" class="shrink-0 rounded-xl px-3 py-2 text-xs border ${selected ? 'bg-[#a8c7fa] text-[#062e6f] border-[#a8c7fa]' : 'bg-white/5 text-[#c4c7cc] border-white/10 hover:bg-white/10'}"><b>${i === 0 ? 'Hôm nay' : `Ngày +${i}`}</b><span class="block text-[10px] ${selected ? 'text-[#062e6f]/75' : 'text-[#9aa0a6]'}">${fmtDateShort(date)}</span></button>`;
+      }).join('');
+      const cfg = data.cfg;
+      return `<div class="space-y-4">
+        <div class="rounded-2xl border border-[#a8c7fa]/25 bg-[#a8c7fa]/[0.06] p-4 space-y-3">
+          <div class="flex flex-wrap items-start justify-between gap-3"><div><div class="font-semibold text-[#e3e3e3]">🗺️ Lộ trình học của bộ từ</div><p class="text-xs text-[#9aa0a6] mt-1">Bảng này hoạt động độc lập; danh sách từ và các chế độ học hiện tại vẫn được giữ nguyên.</p></div><button type="button" onclick="openRoadmapModal()" class="px-3 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-[#e3e3e3] cursor-pointer">⚙️ Cài đặt lộ trình</button></div>
+          <div class="grid grid-cols-3 gap-2"><div class="rounded-xl bg-black/20 p-3"><div class="text-[10px] text-[#9aa0a6]">Tổng số từ</div><div class="text-xl font-bold">${total}</div></div><div class="rounded-xl bg-black/20 p-3"><div class="text-[10px] text-[#9aa0a6]">Đã học</div><div class="text-xl font-bold text-emerald-300">${data.learned.length}</div></div><div class="rounded-xl bg-black/20 p-3"><div class="text-[10px] text-[#9aa0a6]">Tiến độ</div><div class="text-xl font-bold text-[#a8c7fa]">${progress}%</div></div></div>
+          <div class="h-2 rounded-full bg-white/10 overflow-hidden"><div class="h-full rounded-full bg-[#a8c7fa]" style="width:${progress}%"></div></div>
+          <div class="flex flex-wrap gap-2 text-[11px] text-[#aeb4bd]"><span>📘 ${cfg.newPerDay} từ mới/ngày</span><span>✍️ ${cfg.practicePerDay} từ luyện/ngày</span><span>👀 ${cfg.skimPerDay} từ đọc lướt/ngày</span><span>🔁 ${cfg.intervals.join(' → ')} ngày</span></div>
+        </div>
+        <div><div class="text-sm font-semibold mb-2">Chọn ngày học (có thể học trước)</div><div class="flex gap-2 overflow-x-auto pb-1">${dayButtons}</div></div>
+        <div class="flex flex-wrap items-center justify-between gap-2"><div><div class="font-semibold text-[#e3e3e3]">Kế hoạch ngày ${fmtDateVN(data.targetDate)}</div><div class="text-[11px] text-[#9aa0a6]">${roadmapSelectedOffset === 0 ? 'Nhiệm vụ hôm nay' : `Bạn đang xem trước ${roadmapSelectedOffset} ngày`}. Hoàn thành trước sẽ được tính ngay và rút ngắn phần còn lại.</div></div><span class="text-xs text-[#a8c7fa]">${data.newWords.length + data.practiceWords.length + data.skimWords.length} nhiệm vụ từ</span></div>
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-3">${roadmapTaskCard('📘 Từ mới cần học', `${cfg.newPerDay} từ/ngày · từ chưa học`, data.newWords, 'new', deck.id, data.targetDate, 'new')}${roadmapTaskCard('✍️ Luyện tập bằng bài tập', `${cfg.practicePerDay} từ/ngày · đến hạn ôn`, data.practiceWords, 'practice', deck.id, data.targetDate, 'practice')}${roadmapTaskCard('👀 Đọc lướt / nhận diện', `${cfg.skimPerDay} từ/ngày · ôn nhẹ`, data.skimWords, 'skim', deck.id, data.targetDate, 'skim')}</div>
+        <div class="rounded-xl bg-white/[0.035] border border-white/10 p-3 text-[11px] text-[#9aa0a6] leading-relaxed"><b class="text-[#d3d5d8]">Cách tính:</b> Từ mới được phân bổ theo số lượng/ngày. Khi hoàn thành nhóm ở bất kỳ ngày nào, các từ đó được ghi nhận ngay và phần từ mới còn lại tự dồn lên trước. Từ đã học được đưa vào chu kỳ ôn tập; hoàn thành bài luyện sẽ chuyển từ sang mốc ôn tiếp theo. Đọc lướt không làm thay đổi chu kỳ ôn.</div>
+      </div>`;
+    }
+    function completeRoadmapTask(deckId, category, targetDate) {
+      const deck = state.decks.find(d => d.id === deckId);
+      if (!deck) return;
+      const data = getRoadmapTasks(deck, roadmapSelectedOffset);
+      const key = category === 'new' ? 'newWords' : category === 'practice' ? 'practiceWords' : 'skimWords';
+      const selected = data[key] || [];
+      if (!selected.length) return showToast('Nhóm nhiệm vụ này hiện không có từ cần xử lý.', 'info');
+      const today = getLocalTodayIso();
+      const intervals = getRoadmapSettings(deck).intervals;
+      selected.forEach(w => {
+        if (category === 'new') {
+          w.roadmapLearnedAt = today;
+          w.roadmapReviewStage = 0;
+          w.roadmapNextReviewAt = shiftRoadmapDate(today, intervals[0]);
+        } else if (category === 'practice') {
+          const nextStage = Math.min((Number(w.roadmapReviewStage) || 0) + 1, intervals.length - 1);
+          w.roadmapReviewStage = nextStage;
+          w.roadmapNextReviewAt = shiftRoadmapDate(today, intervals[nextStage]);
+          w.roadmapLastPracticeAt = today;
+        } else {
+          w.roadmapLastSkimAt = today;
+        }
+      });
+      saveState();
+      showToast(`Đã ghi nhận ${selected.length} từ. Lộ trình còn lại đã được cập nhật.`, 'ok');
+      render();
+    }
+
     // ================= ROADMAP MODAL =================
     function openRoadmapModal() {
       const deck = getActiveDeck();
-      document.getElementById('roadmap-per-day').value = deck?.perDay || 5;
+      const cfg = deck ? getRoadmapSettings(deck) : { newPerDay: 5, practicePerDay: 10, skimPerDay: 5, intervals: [1, 3, 7, 14, 30] };
+      document.getElementById('roadmap-per-day').value = cfg.newPerDay;
+      document.getElementById('roadmap-practice-per-day').value = cfg.practicePerDay;
+      document.getElementById('roadmap-skim-per-day').value = cfg.skimPerDay;
+      document.getElementById('roadmap-intervals').value = cfg.intervals.join(', ');
       previewRoadmap();
       showModal('roadmap-modal');
     }
@@ -4946,7 +5082,12 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
     function saveRoadmapSetting() {
       const deck = getActiveDeck();
       if (deck) {
-        deck.perDay = parseInt(document.getElementById('roadmap-per-day').value, 10);
+        const newPerDay = Math.max(1, Math.min(50, parseInt(document.getElementById('roadmap-per-day').value, 10) || 5));
+        const practicePerDay = Math.max(0, Math.min(100, parseInt(document.getElementById('roadmap-practice-per-day').value, 10) || 0));
+        const skimPerDay = Math.max(0, Math.min(100, parseInt(document.getElementById('roadmap-skim-per-day').value, 10) || 0));
+        const rawIntervals = document.getElementById('roadmap-intervals').value.split(',').map(v => parseInt(v.trim(), 10)).filter(v => Number.isFinite(v) && v > 0).sort((a, b) => a - b).slice(0, 12);
+        deck.perDay = newPerDay;
+        deck.roadmapSettings = { newPerDay, practicePerDay, skimPerDay, intervals: rawIntervals.length ? rawIntervals : [1, 3, 7, 14, 30] };
         saveState();
       }
       closeRoadmapModal();
@@ -6334,6 +6475,7 @@ Chỉ trả về câu thoại của AI, không giải thích.`;
 
       const tabs = [
         { id: 'overview', label: '📂 Bộ từ' },
+        { id: 'roadmap', label: '🗺️ Lộ trình' },
         { id: 'learn', label: '📝 Học từ' },
         { id: 'test', label: '🎧 Kiểm tra' },
         { id: 'exercise', label: '✍️ Bài tập' },
@@ -6376,7 +6518,7 @@ Chỉ trả về câu thoại của AI, không giải thích.`;
 
           ${allWords.length > 0 ? `
             <div class="flex flex-wrap items-center gap-2">
-              <input id="overview-search" type="search" value="${escHtml(overviewSearch)}" oninput="overviewSearch=this.value; updateOverviewListOnly()" placeholder="🔎 Tìm nhanh từ, nghĩa hoặc nhóm..." class="flex-1 min-w-[200px] bg-black/35 border border-white/10 rounded-xl px-3.5 py-2 text-xs focus:outline-none focus:border-[#a8c7fa]" />
+              <input id="overview-search" type="search" value="${escHtml(overviewSearch)}" oninput="overviewSearch=this.value; scheduleOverviewListUpdate()" placeholder="🔎 Tìm nhanh từ, nghĩa hoặc nhóm..." class="flex-1 min-w-[200px] bg-black/35 border border-white/10 rounded-xl px-3.5 py-2 text-xs focus:outline-none focus:border-[#a8c7fa]" />
               <button id="overview-clear-btn" type="button" onclick="overviewSearch=''; const s=document.getElementById('overview-search'); if(s){s.value=''; s.focus();} updateOverviewListOnly()" class="px-2.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-xs text-[#9aa0a6] cursor-pointer ${overviewSearch ? '' : 'hidden'}">Xóa lọc</button>
             </div>
           ` : ''}
@@ -6398,6 +6540,10 @@ Chỉ trả về câu thoại của AI, không giải thích.`;
 
           <div id="overview-list-wrap" class="space-y-4">${listHTML}</div>
         `;
+      }
+
+      else if (activeTab === 'roadmap') {
+        content = renderRoadmapDashboard(deck);
       }
 
       else if (activeTab === 'learn') {
