@@ -1083,6 +1083,10 @@
           <label class="text-xs text-[#9aa0a6] block mb-1">Câu ví dụ</label>
           <textarea id="ew-example" rows="2" class="w-full bg-black/40 border border-white/10 rounded-lg px-3 py-2 text-xs focus:outline-none focus:border-[#a8c7fa]"></textarea>
         </div>
+        <div>
+          <label class="text-xs text-[#9aa0a6] block mb-1">Dịch câu ví dụ (tiếng Việt)</label>
+          <textarea id="ew-example-vi" rows="2" placeholder="Để trống: bấm 🌐 dịch ở chỗ ví dụ để AI dịch và tự lưu" class="w-full bg-black/40 border border-white/10 rounded-lg px-3 py-2 text-xs focus:outline-none focus:border-[#a8c7fa]"></textarea>
+        </div>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           <div>
             <label class="text-xs text-[#9aa0a6] block mb-1">Từ đồng nghĩa (phân tách bởi dấu phẩy)</label>
@@ -3045,6 +3049,7 @@ gemini: AIza..." class="w-full bg-black/40 border border-white/10 rounded-lg px-
           group: String(it.group || 'Chung').trim(),
           addedAt: it.addedAt || getLocalTodayIso(),
           example: String(it.example || '').trim(),
+          exampleVi: String(it.exampleVi || it.example_vi || '').trim(),
           synonyms: Array.isArray(it.synonyms) ? it.synonyms.filter(Boolean) : [],
           forms: String(it.forms || '').trim(),
           pinned: false,
@@ -3109,6 +3114,7 @@ gemini: AIza..." class="w-full bg-black/40 border border-white/10 rounded-lg px-
         unlearned: false,
         wrongCount: 0,
         example: it.example || buildAutoExample(it.term, deck),
+        exampleVi: it.example ? (it.exampleVi || '') : '',
         synonyms: Array.isArray(it.synonyms) ? it.synonyms : [],
         forms: it.forms || '',
         updatedAt: Date.now()
@@ -3133,7 +3139,7 @@ gemini: AIza..." class="w-full bg-black/40 border border-white/10 rounded-lg px-
               if (d.incoming.ipa) target.ipa = d.incoming.ipa;
               if (d.incoming.pos) target.pos = d.incoming.pos;
               if (d.incoming.group) target.group = d.incoming.group;
-              if (d.incoming.example) target.example = d.incoming.example;
+              if (d.incoming.example) { if (target.example !== d.incoming.example) target.exampleVi = d.incoming.exampleVi || ''; else if (d.incoming.exampleVi) target.exampleVi = d.incoming.exampleVi; target.example = d.incoming.example; }
               if (d.incoming.synonyms?.length) target.synonyms = d.incoming.synonyms;
               if (d.incoming.forms) target.forms = d.incoming.forms;
               target.updatedAt = Date.now();
@@ -3147,7 +3153,7 @@ gemini: AIza..." class="w-full bg-black/40 border border-white/10 rounded-lg px-
               if (d.incoming.ipa) target.ipa = d.incoming.ipa;
               if (d.incoming.pos) target.pos = d.incoming.pos;
               if (d.incoming.group && d.incoming.group !== 'Chung') target.group = d.incoming.group;
-              if (d.incoming.example) target.example = d.incoming.example;
+              if (d.incoming.example) { if (target.example !== d.incoming.example) target.exampleVi = d.incoming.exampleVi || ''; else if (d.incoming.exampleVi) target.exampleVi = d.incoming.exampleVi; target.example = d.incoming.example; }
               if (d.incoming.synonyms?.length) target.synonyms = d.incoming.synonyms;
               if (d.incoming.forms) target.forms = d.incoming.forms;
               target.updatedAt = Date.now();
@@ -3810,6 +3816,7 @@ function canonicalToDeckCandidates(items, defaultGroup = '') {
         pos: canon.pos,
         group: defaultGroup || canon.group || 'Nhập linh hoạt',
         example: canon.example_target,
+        exampleVi: canon.example_vi,
         synonyms: canon.synonyms,
         forms: canon.forms,
         addedAt: getLocalTodayIso()
@@ -4733,6 +4740,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       document.getElementById('ew-pos').value = w.pos || '';
       document.getElementById('ew-group').value = w.group || '';
       document.getElementById('ew-example').value = w.example || '';
+      document.getElementById('ew-example-vi').value = w.exampleVi || '';
       document.getElementById('ew-syn').value = (w.synonyms || []).join(', ');
       document.getElementById('ew-forms').value = w.forms || '';
       document.getElementById('ew-date').value = w.addedAt || getLocalTodayIso();
@@ -4756,6 +4764,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       w.pos = document.getElementById('ew-pos').value.trim();
       w.group = document.getElementById('ew-group').value.trim() || 'Chung';
       w.example = document.getElementById('ew-example').value.trim();
+      w.exampleVi = document.getElementById('ew-example-vi').value.trim();
       w.synonyms = document.getElementById('ew-syn').value.split(',').map(s => s.trim()).filter(Boolean);
       w.forms = document.getElementById('ew-forms').value.trim();
       w.addedAt = document.getElementById('ew-date').value || w.addedAt;
@@ -4995,7 +5004,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
         .slice(0, cfg.skimPerDay);
       return { targetDate, words, learned, unlearned, newWords, freshWords, relearnWords, pendingRelearn, practiceWords, skimWords, cfg };
     }
-    function roadmapTaskCard(title, subtitle, words, category, deckId, targetDate, tint) {
+    function roadmapTaskCard(title, subtitle, words, category, deckId, targetDate, tint, resume = '') {
       const colors = tint === 'new'
         ? 'border-[#a8c7fa]/30 bg-[#a8c7fa]/[0.07]'
         : tint === 'practice'
@@ -5003,15 +5012,33 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
           : 'border-emerald-400/25 bg-emerald-500/[0.06]';
       const numberColor = tint === 'new' ? 'text-[#a8c7fa]' : tint === 'practice' ? 'text-amber-300' : 'text-emerald-300';
       const action = category === 'new' ? 'Học kỹ' : category === 'practice' ? 'Làm bài kiểm tra' : 'Nhận diện từ';
-      return `<button type="button" ${words.length ? `onclick="openRoadmapSession('${escJs(deckId)}','${category}','${targetDate}')"` : 'disabled'} class="text-left w-full rounded-2xl border ${colors} p-4 sm:p-5 min-w-0 hover:border-white/25 transition disabled:opacity-50"><div class="text-4xl sm:text-5xl font-bold tabular-nums ${numberColor}">${words.length}</div><div class="text-base font-semibold text-[#e3e3e3] mt-2">${title}</div><div class="text-sm text-[#9aa0a6] mt-1">${subtitle}</div><div class="text-xs font-semibold text-[#c4c7cc] mt-4">${words.length ? action : 'Không có nhiệm vụ' } →</div></button>`;
+      return `<button type="button" ${words.length ? `onclick="openRoadmapSession('${escJs(deckId)}','${category}','${targetDate}')"` : 'disabled'} class="text-left w-full rounded-2xl border ${colors} p-4 sm:p-5 min-w-0 hover:border-white/25 transition disabled:opacity-50"><div class="text-4xl sm:text-5xl font-bold tabular-nums ${numberColor}">${words.length}</div><div class="text-base font-semibold text-[#e3e3e3] mt-2">${title}</div><div class="text-sm text-[#9aa0a6] mt-1">${subtitle}</div><div class="text-xs font-semibold text-[#c4c7cc] mt-4">${words.length ? (resume ? `Tiếp tục · ${resume}` : action) : 'Không có nhiệm vụ' } →</div></button>`;
     }
+    let rmAutoRestored = {};
     function renderRoadmapDashboard(deck) {
+      if (!roadmapSession && !rmAutoRestored[deck.id]) {
+        rmAutoRestored[deck.id] = true;
+        const pr = readDeckProgress(deck.id);
+        const sv = pr && pr.rmActive && pr.rm && pr.rm[pr.rmActive];
+        if (sv && Array.isArray(sv.ids) && sv.ids.some(id => state.words.some(w => w.id === id))) {
+          roadmapSession = { deckId: deck.id, category: pr.rmActive, targetDate: sv.targetDate, ids: sv.ids.filter(id => state.words.some(w => w.id === id)), ticks: sv.ticks || {}, testSnap: validTestSnap(sv.test) ? sv.test : null };
+          if (pr.rmActive === 'practice') initRoadmapTest();
+        }
+      }
       if (roadmapSession && roadmapSession.deckId === deck.id) return renderRoadmapSession(deck);
       const data = getRoadmapTasks(deck, roadmapSelectedOffset);
       const today = getLocalTodayIso();
       const total = data.words.length;
       const progress = total ? Math.round((data.learned.length / total) * 100) : 0;
       const cfg = data.cfg;
+      const rmSaved = (readDeckProgress(deck.id) || {}).rm || {};
+      const rmResume = c => {
+        const sv = rmSaved[c];
+        if (!sv || sv.targetDate !== data.targetDate) return '';
+        if (c === 'practice') return sv.test && validTestSnap(sv.test) ? `${sv.test.answers.filter(a => a.checked).length}/${sv.test.questions.length} câu` : '';
+        const n = Object.values(sv.ticks || {}).filter(Boolean).length;
+        return n ? `${n}/${(sv.ids || []).length} từ đã tick` : '';
+      };
       const dayButtons = Array.from({ length: 7 }, (_, i) => {
         const date = shiftRoadmapDate(today, i);
         const selected = i === roadmapSelectedOffset;
@@ -5026,10 +5053,75 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
         </div>
         <div><div class="text-sm font-semibold mb-2">Chọn ngày học (có thể học trước)</div><div class="flex gap-2 overflow-x-auto pb-1">${dayButtons}</div></div>
         <div class="flex flex-wrap items-center justify-between gap-2"><div><div class="font-semibold text-[#e3e3e3]">Nhiệm vụ ngày ${fmtDateVN(data.targetDate)}</div><div class="text-[11px] text-[#9aa0a6]">${roadmapSelectedOffset === 0 ? 'Nhiệm vụ hôm nay' : `Bạn đang xem trước ${roadmapSelectedOffset} ngày`}. Nhiệm vụ chưa xong sẽ tiếp tục được tính vào ngày sau.</div></div></div>
-        <div class="grid grid-cols-1 lg:grid-cols-3 gap-3">${roadmapTaskCard('Học từ mới', `${data.freshWords.length} từ mới${data.relearnWords.length ? ` + ${data.relearnWords.length} từ học lại` : ''} · giao diện tab Học từ`, data.newWords, 'new', deck.id, data.targetDate, 'new')}${roadmapTaskCard('Ôn tập', `tối đa ${cfg.practicePerDay} từ/ngày · giao diện tab Kiểm tra`, data.practiceWords, 'practice', deck.id, data.targetDate, 'practice')}${roadmapTaskCard('Nhận diện từ cũ', `tối đa ${cfg.skimPerDay} từ/ngày · chỉ từ đã qua bài ôn tập · giao diện tab Học từ`, data.skimWords, 'skim', deck.id, data.targetDate, 'skim')}</div>
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-3">${roadmapTaskCard('Học từ mới', `${data.freshWords.length} từ mới${data.relearnWords.length ? ` + ${data.relearnWords.length} từ học lại` : ''} · giao diện tab Học từ`, data.newWords, 'new', deck.id, data.targetDate, 'new', rmResume('new'))}${roadmapTaskCard('Ôn tập', `tối đa ${cfg.practicePerDay} từ/ngày · giao diện tab Kiểm tra`, data.practiceWords, 'practice', deck.id, data.targetDate, 'practice', rmResume('practice'))}${roadmapTaskCard('Nhận diện từ cũ', `tối đa ${cfg.skimPerDay} từ/ngày · chỉ từ đã qua bài ôn tập · giao diện tab Học từ`, data.skimWords, 'skim', deck.id, data.targetDate, 'skim', rmResume('skim'))}</div>
         <div class="rounded-xl bg-white/[0.035] border border-white/10 p-3 text-[11px] text-[#9aa0a6] leading-relaxed"><b class="text-[#d3d5d8]">Quy trình:</b> Học từ → Ôn tập (kiểm tra) → Nhận diện. Từ chỉ được sang bước sau khi đã tick học xong và không bị ghim. Từ chưa thuộc, đang ghim hoặc làm sai sẽ quay lại bước Học từ sau ${cfg.intervals[0]} ngày theo chu kỳ lặp lại. Tab Học từ / Kiểm tra vẫn hiển thị toàn bộ từ của bộ.</div>
       </div>`;
     }
+    // ================= LƯU TIẾN ĐỘ HỌC / KIỂM TRA / NÓI (thoát ra vào lại vẫn làm tiếp) =================
+    // Lưu riêng (không nằm trong state nên không làm nặng/đồng bộ), theo bộ từ + ngày hôm nay.
+    const PROGRESS_KEY = 'vocab_progress_v1';
+    function loadProgressAll() {
+      const p = safeParseJsonOrNull(localStorage.getItem(PROGRESS_KEY));
+      return (p && typeof p === 'object') ? p : {};
+    }
+    function readDeckProgress(deckId) {
+      const d = loadProgressAll()[deckId];
+      return (d && d.day === getLocalTodayIso()) ? d : null;
+    }
+    function saveDeckProgress(deckId, mutate) {
+      const all = loadProgressAll();
+      const today = getLocalTodayIso();
+      Object.keys(all).forEach(k => { if (!all[k] || all[k].day !== today) delete all[k]; });
+      const d = all[deckId] || { day: today, bank: null, rm: {}, rmActive: null };
+      if (!d.rm) d.rm = {};
+      mutate(d);
+      all[deckId] = d;
+      safeStorageSet(PROGRESS_KEY, JSON.stringify(all), 'tiến độ học');
+    }
+    function testSnapshot() {
+      return { questions: testQuestions, index: testIndex, answers: testAnswers, gradedAll: testGradedAll, lang: testCfg.lang };
+    }
+    function validTestSnap(b) {
+      return b && Array.isArray(b.questions) && b.questions.length && Array.isArray(b.answers) && b.answers.length === b.questions.length;
+    }
+    function persistRoadmapSession() {
+      const sess = roadmapSession;
+      if (!sess) return;
+      saveDeckProgress(sess.deckId, d => {
+        d.rmActive = sess.category;
+        d.rm[sess.category] = {
+          targetDate: sess.targetDate,
+          ids: sess.ids,
+          ticks: sess.ticks || {},
+          test: sess.category === 'practice' ? (testSource === 'roadmap' ? testSnapshot() : (sess.testSnap || null)) : null
+        };
+      });
+    }
+    function persistTestProgress() {
+      if (!activeDeckId) return;
+      if (testSource === 'roadmap' && roadmapSession) { persistRoadmapSession(); return; }
+      if (testSource === 'bank' && testQuestions.length) saveDeckProgress(activeDeckId, d => { d.bank = testSnapshot(); });
+    }
+    let testInputTimer = null;
+    function onTestInput() {
+      saveCurrentTestInputs();
+      clearTimeout(testInputTimer);
+      testInputTimer = setTimeout(persistTestProgress, 500);
+    }
+    function clearRoadmapProgress(deckId, category) {
+      saveDeckProgress(deckId, d => { delete d.rm[category]; if (d.rmActive === category) d.rmActive = null; });
+    }
+    function flushProgress() {
+      try {
+        if (currentView !== 'deck' || !activeDeckId) return;
+        if (document.getElementById('inp-dictation')) saveCurrentTestInputs();
+        persistTestProgress();
+        if (spQueue.length && spMessages.length) saveSpeakingCheckpoint();
+      } catch (e) {}
+    }
+    document.addEventListener('visibilitychange', () => { if (document.hidden) flushProgress(); });
+    window.addEventListener('pagehide', flushProgress);
+
     // ================= LỘ TRÌNH: PHIÊN HỌC / ÔN TẬP / NHẬN DIỆN =================
     // Học từ mới + Nhận diện từ cũ  → dùng lại giao diện tab "Học từ" (Google Note)
     // Ôn tập                          → dùng lại giao diện tab "Kiểm tra"
@@ -5048,8 +5140,13 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       stopTestTimer();
       noteFullscreen = false;
       noteSettingsOpen = false;
-      roadmapSession = { deckId, category, targetDate, ids: words.map(w => w.id), ticks: {}, testSnap: null };
+      const saved = readDeckProgress(deckId)?.rm?.[category];
+      const usable = saved && saved.targetDate === targetDate && Array.isArray(saved.ids) && saved.ids.some(id => state.words.some(w => w.id === id));
+      roadmapSession = usable
+        ? { deckId, category, targetDate, ids: saved.ids.filter(id => state.words.some(w => w.id === id)), ticks: saved.ticks || {}, testSnap: validTestSnap(saved.test) ? saved.test : null }
+        : { deckId, category, targetDate, ids: words.map(w => w.id), ticks: {}, testSnap: null };
       if (category === 'practice') initRoadmapTest();
+      persistRoadmapSession();
       render();
     }
     function leaveRoadmapSession() {
@@ -5058,7 +5155,16 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       noteSettingsOpen = false;
       if (testSource === 'roadmap') { stopTestTimer(); testQuestions = []; testSource = 'bank'; }
     }
-    function closeRoadmapSession() { leaveRoadmapSession(); render(); }
+    function closeRoadmapSession() {
+      if (roadmapSession) {
+        if (testSource === 'roadmap') saveCurrentTestInputs();
+        persistRoadmapSession();
+        const did = roadmapSession.deckId;
+        saveDeckProgress(did, d => { d.rmActive = null; });
+      }
+      leaveRoadmapSession();
+      render();
+    }
 
     // ---------- Ôn tập: dựng câu hỏi theo từng từ, chấm theo đúng cách của tab Kiểm tra ----------
     function buildRoadmapTestQuestions(deck, words) {
@@ -5159,6 +5265,10 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
                 </span>
                 <span class="text-[#9aa0a6]">Gợi ý đáp án: <b class="text-[#d3d5d8]">${escHtml(testCfg.lang === 'vi-VN' ? q.target : q.vi)}</b></span>
               </div>
+              <div class="text-xs space-y-1.5">
+                ${trButton('test:' + testIndex + ':' + (q.wordId || q.fromWord || ''), q.target, q.wordId || q.fromWord || '', (q.wordId || q.fromWord) ? '' : q.vi, 'px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-200 border border-amber-400/30 hover:bg-amber-500/25 cursor-pointer', '🌐 Dịch câu')}
+                ${trBlock('test:' + testIndex + ':' + (q.wordId || q.fromWord || ''), 'text-amber-100/90 leading-relaxed')}
+              </div>
             </div>
           `;
         }
@@ -5187,8 +5297,8 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
             </div>
 
             <div class="space-y-3">
-              <textarea id="inp-dictation" rows="2" placeholder="1. Chép lại chính xác câu ${testCfg.lang === 'vi-VN' ? 'tiếng Việt' : (ko ? 'tiếng Hàn' : 'tiếng Anh')} bạn vừa nghe..." class="w-full bg-black/35 border border-white/10 rounded-xl p-3 text-sm focus:outline-none focus:border-[#a8c7fa]">${escHtml(ans.dictation)}</textarea>
-              <textarea id="inp-translation" rows="2" placeholder="2. Dịch sang ${testCfg.lang === 'vi-VN' ? (ko ? 'tiếng Hàn' : 'tiếng Anh') : 'tiếng Việt'}..." class="w-full bg-black/35 border border-white/10 rounded-xl p-3 text-sm focus:outline-none focus:border-[#a8c7fa]">${escHtml(ans.translation)}</textarea>
+              <textarea id="inp-dictation" oninput="onTestInput()" rows="2" placeholder="1. Chép lại chính xác câu ${testCfg.lang === 'vi-VN' ? 'tiếng Việt' : (ko ? 'tiếng Hàn' : 'tiếng Anh')} bạn vừa nghe..." class="w-full bg-black/35 border border-white/10 rounded-xl p-3 text-sm focus:outline-none focus:border-[#a8c7fa]">${escHtml(ans.dictation)}</textarea>
+              <textarea id="inp-translation" oninput="onTestInput()" rows="2" placeholder="2. Dịch sang ${testCfg.lang === 'vi-VN' ? (ko ? 'tiếng Hàn' : 'tiếng Anh') : 'tiếng Việt'}..." class="w-full bg-black/35 border border-white/10 rounded-xl p-3 text-sm focus:outline-none focus:border-[#a8c7fa]">${escHtml(ans.translation)}</textarea>
             </div>
 
             ${gradingHTML}
@@ -5200,7 +5310,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
                 ${testCfg.mode === 'all' && !testGradedAll ? `<button type="button" onclick="submitAllTestQuestions()" class="px-5 py-2 rounded-xl bg-emerald-400 text-[#052e16] text-sm font-semibold cursor-pointer">Nộp toàn bộ bài</button>` : ''}
               </div>
               <div class="flex gap-2">
-                ${testIndex < testQuestions.length - 1 ? `<button type="button" onclick="nextTestQuestion()" class="px-4 py-2 rounded-xl bg-[#a8c7fa]/20 text-[#a8c7fa] hover:bg-[#a8c7fa]/30 text-sm font-semibold cursor-pointer">Câu tiếp theo →</button>` : (rm ? '' : `<button type="button" onclick="initTestSession(); render()" class="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium cursor-pointer">🔄 Làm lại bài mới</button>`)}
+                ${testIndex < testQuestions.length - 1 ? `<button type="button" onclick="nextTestQuestion()" class="px-4 py-2 rounded-xl bg-[#a8c7fa]/20 text-[#a8c7fa] hover:bg-[#a8c7fa]/30 text-sm font-semibold cursor-pointer">Câu tiếp theo →</button>` : (rm ? '' : `<button type="button" onclick="initTestSession(true); render()" class="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium cursor-pointer">🔄 Làm lại bài mới</button>`)}
               </div>
             </div>
           </div>
@@ -5218,12 +5328,14 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
     function toggleRoadmapTick(id) {
       if (!roadmapSession) return;
       roadmapSession.ticks[id] = !roadmapSession.ticks[id];
+      persistRoadmapSession();
       render();
     }
     function resetRoadmapTicks() {
       if (!roadmapSession) return;
       roadmapSession.ticks = {};
       noteSettingsOpen = false;
+      persistRoadmapSession();
       render();
     }
     function renderRoadmapNoteSession(deck, isFs) {
@@ -5404,6 +5516,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
         w.updatedAt = now;
       });
       saveState();
+      clearRoadmapProgress(deck.id, category);
       leaveRoadmapSession();
       const lead = category === 'new'
         ? `Học từ: ${passed}/${ids.length} từ đã thuộc → sang bước Ôn tập`
@@ -5710,9 +5823,11 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
               <div class="flex items-center gap-2 text-xs">
                 <button type="button" onclick="speak('${escJs(w.example)}', '${lang}', ttsPrefs.rateNormal)" class="px-2 py-0.5 rounded-md bg-[#a8c7fa]/15 text-[#a8c7fa] hover:bg-[#a8c7fa]/25 cursor-pointer">🔊 Nghe ví dụ</button>
                 <button type="button" onclick="speak('${escJs(w.example)}', '${lang}', ttsPrefs.rateSlow)" class="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 cursor-pointer">🐢 Chậm</button>
+                ${trButton('dt:' + w.id, w.example, w.id, '', 'px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 cursor-pointer', '🌐 Dịch')}
               </div>
             </div>
             <p class="text-sm leading-relaxed">${escHtml(w.example)}</p>
+            ${trBlock('dt:' + w.id, 'text-sm text-amber-100/90 leading-relaxed')}
           </div>
         ` : ''}
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -5741,10 +5856,22 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
     function closeFullDetail() { hideModal('detail-modal'); }
 
     // ================= TEST TAB (Đồng bộ ngôn ngữ & 6 cấp độ) =================
-    function initTestSession() {
+    function initTestSession(force = false) {
       stopTestTimer();
       if (activeTab === 'roadmap' && roadmapSession && roadmapSession.category === 'practice') { initRoadmapTest(); return; }
       testSource = 'bank';
+      if (!force && activeDeckId) {
+        const b = (readDeckProgress(activeDeckId) || {}).bank;
+        if (validTestSnap(b)) {
+          if (b.lang === 'vi-VN' || b.lang === testCfg.lang) testCfg.lang = b.lang;
+          testQuestions = b.questions;
+          testIndex = Math.max(0, Math.min(Number(b.index) || 0, b.questions.length - 1));
+          testAnswers = b.answers;
+          testGradedAll = !!b.gradedAll;
+          startQuestionTimer();
+          return;
+        }
+      }
       const deck = getActiveDeck();
       const base = langBase(deck?.lang);
       const lvl = deck?.level || getLevelsForLang(base)[0];
@@ -5766,7 +5893,8 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
           target: w.example.trim(),
           vi: `${w.meaning} (${w.term})`,
           keywordsVi: w.meaning.toLowerCase().split(/[,;/]/).map(s => s.trim()).filter(Boolean),
-          keywordsTarget: [w.term]
+          keywordsTarget: [w.term],
+          fromWord: w.id
         });
         seen.add(w.example);
       });
@@ -5775,6 +5903,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       testIndex = 0;
       testGradedAll = false;
       testAnswers = testQuestions.map(() => ({ dictation: '', translation: '', checked: false }));
+      persistTestProgress();
       startQuestionTimer();
     }
 
@@ -5824,7 +5953,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       testCfg.secondsPerQ = parseInt(document.getElementById('cfg-test-seconds').value, 10) || 60;
       testCfg.mode = document.getElementById('cfg-test-mode').value;
       closeTestSettings();
-      initTestSession();
+      initTestSession(true);
       render();
     }
 
@@ -5876,6 +6005,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       if (testAnswers.every(a => a.checked)) {
         finalizeTestScores();
       }
+      persistTestProgress();
       render();
     }
     function finalizeTestScores() {
@@ -5897,6 +6027,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       saveCurrentTestInputs();
       if (testIndex < testQuestions.length - 1) {
         testIndex++;
+        persistTestProgress();
         startQuestionTimer();
         render();
       }
@@ -5905,6 +6036,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       saveCurrentTestInputs();
       if (testIndex > 0) {
         testIndex--;
+        persistTestProgress();
         startQuestionTimer();
         render();
       }
@@ -5915,6 +6047,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       testGradedAll = true;
       testAnswers.forEach(a => a.checked = true);
       finalizeTestScores();
+      persistTestProgress();
       render();
     }
 
@@ -6366,6 +6499,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
         spTargetWords = unused.slice(0, 3);
       }
 
+      saveSpeakingCheckpoint();
       spAiBusy = true;
       render();
 
@@ -6550,6 +6684,61 @@ Trả về ĐÚNG 1 object JSON (không markdown):
       render();
     }
 
+    // ================= DỊCH CÂU VÍ DỤ / CÂU HỘI THOẠI (dùng chung mọi nơi) =================
+    // Thứ tự: bản dịch đã lưu trong từ → cache → AI (Gemini) rồi tự lưu lại → gợi ý offline
+    const TR_CACHE_KEY = 'vocab_tr_cache_v1';
+    let trCache = (() => { const p = safeParseJsonOrNull(localStorage.getItem(TR_CACHE_KEY)); return (p && typeof p === 'object') ? p : {}; })();
+    let trUi = {};
+    function trKey(t) { return String(t || '').normalize('NFC').trim(); }
+    function trSaveCache() {
+      const keys = Object.keys(trCache);
+      if (keys.length > 600) keys.slice(0, keys.length - 500).forEach(k => delete trCache[k]);
+      safeStorageSet(TR_CACHE_KEY, JSON.stringify(trCache), 'bản dịch');
+    }
+    function trOfflineGloss(text, deck) {
+      const low = String(text || '').toLowerCase();
+      const hits = state.words.filter(w => w.deckId === deck?.id && w.term && low.includes(String(w.term).toLowerCase())).slice(0, 5).map(w => `${w.term}: ${w.meaning}`);
+      return (hits.length ? `Từ trong câu: ${hits.join(' · ')}. ` : '') + 'Chưa gắn API AI nên chưa dịch được cả câu (bấm ✨ ở thanh trên để gắn).';
+    }
+    function trButton(uiKey, text, wordId, knownVi, cls, label) {
+      return `<button type="button" class="${cls}" onclick="toggleTranslate('${escJs(uiKey)}','${escJs(text)}','${escJs(wordId || '')}','${escJs(knownVi || '')}')">${label || '🌐 dịch'}</button>`;
+    }
+    function trBlock(uiKey, cls) {
+      const st = trUi[uiKey];
+      if (!st || !st.open) return '';
+      if (st.loading) return `<div class="${cls}">⏳ Đang dịch...</div>`;
+      return `<div class="${cls}"><b>🌐</b> ${escHtml(st.text || '')}${st.error ? `<div class="text-[11px] text-red-300 mt-0.5">Lỗi AI: ${escHtml(st.error)}</div>` : ''}</div>`;
+    }
+    async function toggleTranslate(uiKey, text, wordId, knownVi) {
+      const cur = trUi[uiKey];
+      if (cur && cur.open) { trUi[uiKey] = { ...cur, open: false }; render(); return; }
+      const deck = getActiveDeck();
+      const word = wordId ? state.words.find(w => w.id === wordId) : null;
+      const key = trKey(text);
+      let known = '';
+      if (word && trKey(word.term) === key) known = word.meaning || '';
+      else if (word && word.example && trKey(word.example) === key && word.exampleVi) known = word.exampleVi;
+      else if (trCache[key]) known = trCache[key];
+      else if (knownVi) known = knownVi;
+      if (known) { trUi[uiKey] = { open: true, text: known }; render(); return; }
+      if (!getProviderKey(geminiCfg.provider)) { trUi[uiKey] = { open: true, text: trOfflineGloss(text, deck) }; render(); return; }
+      trUi[uiKey] = { open: true, loading: true };
+      render();
+      try {
+        const ko = isKorean(deck?.lang);
+        const prompt = `Dịch tự nhiên, chính xác câu ${ko ? 'tiếng Hàn' : 'tiếng Anh'} sau sang tiếng Việt (giữ nguyên sắc thái). Chỉ trả về bản dịch tiếng Việt, không giải thích:\n"${text}"`;
+        const out = String(await callGeminiGenerate([{ text: prompt }], null, false, 512)).replace(/^["'“”]|["'“”]$/g, '').trim();
+        if (!out) throw new Error('AI không trả về bản dịch');
+        trCache[key] = out;
+        trSaveCache();
+        if (word && word.example && trKey(word.example) === key) { word.exampleVi = out; word.updatedAt = Date.now(); saveState(); }
+        trUi[uiKey] = { open: true, text: out };
+      } catch (err) {
+        trUi[uiKey] = { open: true, text: trOfflineGloss(text, deck), error: err.message };
+      }
+      render();
+    }
+
     // ================= CONVERSATION SPEAKING ENGINE =================
     function getCurrentSuggestedWords() {
       if (!spQueue.length) return [];
@@ -6646,7 +6835,9 @@ Chỉ trả về câu thoại của AI, không giải thích.`;
                       <p class="text-[#d3d5d8] text-xs sm:text-sm italic">"${escHtml(w.example)}"</p>
                       <button type="button" onclick="speak('${escJs(w.example)}', '${lang}', ttsPrefs.rateNormal)" class="px-2 py-0.5 rounded-md bg-white/10 hover:bg-[#a8c7fa]/20 text-[11px] text-[#a8c7fa] cursor-pointer" title="Nghe ví dụ">🔊</button>
                       <button type="button" onclick="speak('${escJs(w.example)}', '${lang}', ttsPrefs.rateSlow)" class="px-2 py-0.5 rounded-md bg-white/10 hover:bg-emerald-500/20 text-[11px] text-emerald-300 cursor-pointer" title="Đọc chậm ví dụ">🐢</button>
+                      ${trButton('ov:' + w.id, w.example, w.id, '', 'px-2 py-0.5 rounded-md bg-white/10 hover:bg-amber-500/20 text-[11px] text-amber-200 cursor-pointer', '🌐 dịch')}
                     </div>
+                    ${trBlock('ov:' + w.id, 'text-xs text-amber-100/90 leading-relaxed')}
                   ` : ''}
                   <div class="flex flex-wrap items-center gap-2 pt-0.5">
                     <button type="button" onclick="toggleLvl2('${escJs(w.id)}')" class="inline-flex items-center gap-1.5 text-xs text-[#a8c7fa] hover:underline font-medium cursor-pointer">
@@ -6703,7 +6894,9 @@ Chỉ trả về câu thoại của AI, không giải thích.`;
                   <div class="flex flex-wrap items-center gap-1.5">
                     <button type="button" class="gn-mini-play" onclick="speak('${escJs(w.example)}', '${lang}', ttsPrefs.rateNormal)">🔊 nghe ví dụ</button>
                     <button type="button" class="gn-mini-play" onclick="speak('${escJs(w.example)}', '${lang}', ttsPrefs.rateSlow)">🐢 chậm</button>
+                    ${trButton('note:' + w.id, w.example, w.id, '', 'gn-mini-play', '🌐 dịch')}
                   </div>
+                  ${trBlock('note:' + w.id, 'gn-muted text-[13px] leading-relaxed')}
                 </div>
               ` : ''}
               <div class="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-[12px] gn-muted">
@@ -7144,8 +7337,8 @@ Chỉ trả về câu thoại của AI, không giải thích.`;
             <div class="glass-card rounded-3xl p-5 sm:p-6 space-y-6">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex p-1 rounded-xl bg-black/40 border border-white/10 text-xs">
-                  <button type="button" onclick="spMode='voice'; render()" class="px-3.5 py-1.5 rounded-lg font-medium cursor-pointer ${spMode === 'voice' ? 'bg-[#a8c7fa] text-[#062e6f]' : 'text-[#9aa0a6]'}">🎙️ Nói (Voice)</button>
-                  <button type="button" onclick="spMode='chat'; render()" class="px-3.5 py-1.5 rounded-lg font-medium cursor-pointer ${spMode === 'chat' ? 'bg-[#a8c7fa] text-[#062e6f]' : 'text-[#9aa0a6]'}">💬 Nhắn tin (Chat)</button>
+                  <button type="button" onclick="spMode='voice'; saveSpeakingCheckpoint(); render()" class="px-3.5 py-1.5 rounded-lg font-medium cursor-pointer ${spMode === 'voice' ? 'bg-[#a8c7fa] text-[#062e6f]' : 'text-[#9aa0a6]'}">🎙️ Nói (Voice)</button>
+                  <button type="button" onclick="spMode='chat'; saveSpeakingCheckpoint(); render()" class="px-3.5 py-1.5 rounded-lg font-medium cursor-pointer ${spMode === 'chat' ? 'bg-[#a8c7fa] text-[#062e6f]' : 'text-[#9aa0a6]'}">💬 Nhắn tin (Chat)</button>
                 </div>
                 <div class="flex items-center gap-2">
                   <button type="button" onclick="restartSpeakingFresh()" class="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-[#9aa0a6] hover:text-white text-xs cursor-pointer">↻ Làm lại</button>
@@ -7190,11 +7383,11 @@ Chỉ trả về câu thoại của AI, không giải thích.`;
               ` : `
                 <div class="space-y-3">
                   <div class="space-y-2.5 max-h-64 overflow-y-auto pr-1">
-                    ${spMessages.map(m => `
+                    ${spMessages.map((m, mi) => `
                       <div class="flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}">
                         <div class="max-w-[85%] px-4 py-2.5 rounded-2xl text-sm space-y-1.5 ${m.role === 'user' ? 'bg-[#a8c7fa] text-[#062e6f] font-medium' : 'bg-white/10 text-[#e3e3e3]'}">
                           <div>${escHtml(m.text)}</div>
-                          ${m.role === 'ai' ? `<div class="flex gap-2 text-[11px]"><button type="button" onclick="speak('${escJs(m.text)}', '${base}', ttsPrefs.rateNormal)" class="text-[#a8c7fa] hover:underline cursor-pointer">🔊 Nghe</button><button type="button" onclick="speak('${escJs(m.text)}', '${base}', ttsPrefs.rateSlow)" class="text-emerald-300 hover:underline cursor-pointer">🐢 Chậm</button></div>` : ''}
+                          ${m.role === 'ai' ? `<div class="flex gap-2 text-[11px]"><button type="button" onclick="speak('${escJs(m.text)}', '${base}', ttsPrefs.rateNormal)" class="text-[#a8c7fa] hover:underline cursor-pointer">🔊 Nghe</button><button type="button" onclick="speak('${escJs(m.text)}', '${base}', ttsPrefs.rateSlow)" class="text-emerald-300 hover:underline cursor-pointer">🐢 Chậm</button>${trButton('sp:' + mi, m.text, '', '', 'text-amber-200 hover:underline cursor-pointer', '🌐 Dịch')}</div>${trBlock('sp:' + mi, 'text-[12px] text-amber-100/90 border-t border-white/10 pt-1')}` : ''}
                         </div>
                       </div>
                     `).join('')}
@@ -7249,8 +7442,8 @@ Chỉ trả về câu thoại của AI, không giải thích.`;
                   ${spMessages.map((m, msgIdx) => {
                     if (m.role === 'ai') return `
                       <div class="p-3 rounded-xl bg-white/5 text-sm flex items-start justify-between gap-2">
-                        <div><b class="text-[#a8c7fa]">AI:</b> ${escHtml(m.text)}</div>
-                        <button type="button" onclick="speak('${escJs(m.text)}', '${base}', ttsPrefs.rateNormal)" class="text-xs text-[#a8c7fa] shrink-0 cursor-pointer">🔊</button>
+                        <div><b class="text-[#a8c7fa]">AI:</b> ${escHtml(m.text)}${trBlock('sp:' + msgIdx, 'text-xs text-amber-100/90 mt-1.5')}</div>
+                        <div class="flex items-center gap-2 shrink-0"><button type="button" onclick="speak('${escJs(m.text)}', '${base}', ttsPrefs.rateNormal)" class="text-xs text-[#a8c7fa] cursor-pointer">🔊</button>${trButton('sp:' + msgIdx, m.text, '', '', 'text-xs text-amber-200 cursor-pointer', '🌐')}</div>
                       </div>
                     `;
                     const aiRev = spAiReviews[msgIdx];
