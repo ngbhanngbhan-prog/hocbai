@@ -1836,6 +1836,8 @@ gemini: AIza..." class="w-full bg-black/40 border border-white/10 rounded-lg px-
     let activeDeckId = null;
     let activeTab = 'overview';
     let roadmapSelectedOffset = 0;
+    let roadmapSession = null;
+    let pledgeRevealNow = null; // id bộ từ đang được hiện mật khẩu cam kết (chỉ trong bộ nhớ, rời tab là mất)
     let overviewSearchTimer = null;
     let sortBy = 'addedAt';
     let openLevel1 = {};
@@ -1850,6 +1852,7 @@ gemini: AIza..." class="w-full bg-black/40 border border-white/10 rounded-lg px-
     let testIndex = 0;
     let testAnswers = [];
     let testGradedAll = false;
+    let testSource = 'bank'; // 'bank' = tab Kiểm tra · 'roadmap' = bài ôn tập trong Lộ trình
     let testTimeLeft = 60;
     let testTimerHandle = null;
 
@@ -2569,6 +2572,7 @@ gemini: AIza..." class="w-full bg-black/40 border border-white/10 rounded-lg px-
       if (testTimerHandle) { clearInterval(testTimerHandle); testTimerHandle = null; }
     }
     function goHome() {
+      pledgeRevealNow = null;
       stopTestTimer();
       noteFullscreen = false;
       noteSettingsOpen = false;
@@ -2580,6 +2584,7 @@ gemini: AIza..." class="w-full bg-black/40 border border-white/10 rounded-lg px-
       render();
     }
     function openDeck(id, tab = 'overview') {
+      pledgeRevealNow = null;
       stopTestTimer();
       noteFullscreen = false;
       noteSettingsOpen = false;
@@ -2608,8 +2613,16 @@ gemini: AIza..." class="w-full bg-black/40 border border-white/10 rounded-lg px-
       render();
     }
     function switchTab(tab) {
+      pledgeRevealNow = null;
+      // Đang làm bài ôn tập của lộ trình mà chuyển tab: lưu lại tiến độ để quay lại làm tiếp
+      if (activeTab === 'roadmap' && testSource === 'roadmap' && roadmapSession && roadmapSession.category === 'practice') {
+        saveCurrentTestInputs();
+        roadmapSession.testSnap = { questions: testQuestions, index: testIndex, answers: testAnswers, gradedAll: testGradedAll };
+        testSource = 'bank';
+        testQuestions = [];
+      }
       stopTestTimer();
-      if (tab !== 'learn') noteFullscreen = false;
+      if (tab !== 'learn' && tab !== 'roadmap') noteFullscreen = false;
       noteSettingsOpen = false;
       activeTab = tab;
       const deck = getActiveDeck();
@@ -4941,15 +4954,31 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       cfg.intervals = cfg.intervals.map(n => Math.max(1, Math.min(365, Number(n) || 1))).slice(0, 12);
       return cfg;
     }
+    // Quy trình mỗi từ:  HỌC TỪ  →  ÔN TẬP (kiểm tra)  →  NHẬN DIỆN
+    // - Chỉ từ đã học xong (tick + không ghim) mới được sang bước Ôn tập.
+    // - Chỉ từ đã qua Ôn tập ít nhất 1 lần mới được sang bước Nhận diện.
+    // - Từ chưa thuộc / đang ghim / làm sai ở bất kỳ bước nào => quay lại bước Học từ theo chu kỳ lặp lại (intervals[0]).
+    function roadmapIsRelearnPending(w) {
+      return (!w.roadmapLearnedAt && !!w.roadmapLearnDueAt) || (!!w.roadmapLearnedAt && !!w.pinned);
+    }
     function getRoadmapTasks(deck, offset = 0) {
       const cfg = getRoadmapSettings(deck);
       const today = getLocalTodayIso();
       const targetDate = shiftRoadmapDate(today, offset);
       const words = state.words.filter(w => w.deckId === deck.id);
-      const learned = words.filter(w => !!w.roadmapLearnedAt);
-      const unlearned = words.filter(w => !w.roadmapLearnedAt)
-        .sort((a, b) => String(a.addedAt || '').localeCompare(String(b.addedAt || '')) || String(a.term || '').localeCompare(String(b.term || '')));
-      const newWords = unlearned.slice(offset * cfg.newPerDay, (offset + 1) * cfg.newPerDay);
+      const byAdded = (a, b) => String(a.addedAt || '').localeCompare(String(b.addedAt || '')) || String(a.term || '').localeCompare(String(b.term || ''));
+
+      // 1) Học từ = từ học lại đến hạn (ưu tiên) + từ mới chưa từng học
+      const pendingRelearn = words.filter(roadmapIsRelearnPending);
+      const relearnWords = pendingRelearn
+        .filter(w => (w.roadmapLearnDueAt || today) <= targetDate)
+        .sort((a, b) => String(a.roadmapLearnDueAt || today).localeCompare(String(b.roadmapLearnDueAt || today)) || byAdded(a, b));
+      const unlearned = words.filter(w => !w.roadmapLearnedAt && !w.roadmapLearnDueAt).sort(byAdded);
+      const freshWords = unlearned.slice(offset * cfg.newPerDay, (offset + 1) * cfg.newPerDay);
+      const newWords = [...relearnWords, ...freshWords];
+
+      // 2) Ôn tập = từ đã học xong, không ghim, đến hạn theo chu kỳ lặp lại
+      const learned = words.filter(w => !!w.roadmapLearnedAt && !w.pinned);
       const practiceWords = learned
         .filter(w => {
           const due = w.roadmapNextReviewAt || shiftRoadmapDate(w.roadmapLearnedAt, cfg.intervals[0]);
@@ -4958,11 +4987,13 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
         .sort((a, b) => String(a.roadmapNextReviewAt || '').localeCompare(String(b.roadmapNextReviewAt || '')))
         .slice(0, cfg.practicePerDay);
       const practiceIds = new Set(practiceWords.map(w => w.id));
+
+      // 3) Nhận diện = chỉ từ đã qua ít nhất 1 bài ôn tập
       const skimWords = learned
-        .filter(w => !practiceIds.has(w.id) && (!w.roadmapLastSkimAt || w.roadmapLastSkimAt < targetDate))
-        .sort((a, b) => String(a.roadmapLastSkimAt || a.roadmapLearnedAt || '').localeCompare(String(b.roadmapLastSkimAt || b.roadmapLearnedAt || '')))
+        .filter(w => !!w.roadmapLastPracticeAt && !practiceIds.has(w.id) && (!w.roadmapLastSkimAt || w.roadmapLastSkimAt < targetDate))
+        .sort((a, b) => String(a.roadmapLastSkimAt || a.roadmapLastPracticeAt || '').localeCompare(String(b.roadmapLastSkimAt || b.roadmapLastPracticeAt || '')))
         .slice(0, cfg.skimPerDay);
-      return { targetDate, words, learned, unlearned, newWords, practiceWords, skimWords, cfg };
+      return { targetDate, words, learned, unlearned, newWords, freshWords, relearnWords, pendingRelearn, practiceWords, skimWords, cfg };
     }
     function roadmapTaskCard(title, subtitle, words, category, deckId, targetDate, tint) {
       const colors = tint === 'new'
@@ -4970,62 +5001,509 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
         : tint === 'practice'
           ? 'border-amber-400/25 bg-amber-500/[0.06]'
           : 'border-emerald-400/25 bg-emerald-500/[0.06]';
-      const preview = words.slice(0, 8).map(w => `<div class="flex items-center justify-between gap-3 py-1.5 border-b border-white/5 last:border-0"><span class="text-xs text-[#e3e3e3]">${escHtml(w.term || 'Chưa có từ')}</span><span class="text-[11px] text-[#9aa0a6] text-right">${escHtml(w.meaning || '')}</span></div>`).join('');
-      const action = words.length
-        ? `<button type="button" onclick="completeRoadmapTask('${escJs(deckId)}','${category}','${targetDate}')" class="mt-3 w-full py-2 rounded-lg ${tint === 'new' ? 'bg-[#a8c7fa] text-[#062e6f]' : tint === 'practice' ? 'bg-amber-400/20 text-amber-100 border border-amber-300/25' : 'bg-emerald-400/15 text-emerald-100 border border-emerald-300/25'} text-xs font-semibold hover:opacity-90 cursor-pointer">✓ Hoàn thành ${words.length} từ</button>`
-        : `<div class="mt-3 text-[11px] text-[#8b929b]">Chưa có từ trong nhóm này.</div>`;
-      return `<section class="rounded-xl border ${colors} p-3.5 min-w-0"><div class="flex items-start justify-between gap-2"><div><div class="text-sm font-semibold text-[#e3e3e3]">${title}</div><div class="text-[11px] text-[#9aa0a6] mt-0.5">${subtitle}</div></div><span class="text-lg font-bold tabular-nums">${words.length}</span></div>${preview ? `<div class="mt-2">${preview}</div>` : ''}${words.length > 8 ? `<div class="text-[10px] text-[#9aa0a6] mt-1">Hiển thị 8/${words.length} từ đầu tiên.</div>` : ''}${action}</section>`;
+      const numberColor = tint === 'new' ? 'text-[#a8c7fa]' : tint === 'practice' ? 'text-amber-300' : 'text-emerald-300';
+      const action = category === 'new' ? 'Học kỹ' : category === 'practice' ? 'Làm bài kiểm tra' : 'Nhận diện từ';
+      return `<button type="button" ${words.length ? `onclick="openRoadmapSession('${escJs(deckId)}','${category}','${targetDate}')"` : 'disabled'} class="text-left w-full rounded-2xl border ${colors} p-4 sm:p-5 min-w-0 hover:border-white/25 transition disabled:opacity-50"><div class="text-4xl sm:text-5xl font-bold tabular-nums ${numberColor}">${words.length}</div><div class="text-base font-semibold text-[#e3e3e3] mt-2">${title}</div><div class="text-sm text-[#9aa0a6] mt-1">${subtitle}</div><div class="text-xs font-semibold text-[#c4c7cc] mt-4">${words.length ? action : 'Không có nhiệm vụ' } →</div></button>`;
     }
     function renderRoadmapDashboard(deck) {
+      if (roadmapSession && roadmapSession.deckId === deck.id) return renderRoadmapSession(deck);
       const data = getRoadmapTasks(deck, roadmapSelectedOffset);
       const today = getLocalTodayIso();
       const total = data.words.length;
       const progress = total ? Math.round((data.learned.length / total) * 100) : 0;
+      const cfg = data.cfg;
       const dayButtons = Array.from({ length: 7 }, (_, i) => {
         const date = shiftRoadmapDate(today, i);
         const selected = i === roadmapSelectedOffset;
         return `<button type="button" onclick="roadmapSelectedOffset=${i}; render()" class="shrink-0 rounded-xl px-3 py-2 text-xs border ${selected ? 'bg-[#a8c7fa] text-[#062e6f] border-[#a8c7fa]' : 'bg-white/5 text-[#c4c7cc] border-white/10 hover:bg-white/10'}"><b>${i === 0 ? 'Hôm nay' : `Ngày +${i}`}</b><span class="block text-[10px] ${selected ? 'text-[#062e6f]/75' : 'text-[#9aa0a6]'}">${fmtDateShort(date)}</span></button>`;
       }).join('');
-      const cfg = data.cfg;
       return `<div class="space-y-4">
-        <div class="rounded-2xl border border-[#a8c7fa]/25 bg-[#a8c7fa]/[0.06] p-4 space-y-3">
-          <div class="flex flex-wrap items-start justify-between gap-3"><div><div class="font-semibold text-[#e3e3e3]">🗺️ Lộ trình học của bộ từ</div><p class="text-xs text-[#9aa0a6] mt-1">Bảng này hoạt động độc lập; danh sách từ và các chế độ học hiện tại vẫn được giữ nguyên.</p></div><button type="button" onclick="openRoadmapModal()" class="px-3 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-[#e3e3e3] cursor-pointer">⚙️ Cài đặt lộ trình</button></div>
+        <div class="rounded-2xl border border-white/10 bg-white/[0.025] p-4 space-y-3">
+          <div class="flex flex-wrap items-start justify-between gap-3"><div><div class="font-semibold text-xl text-[#e3e3e3]">Lộ trình học</div><p class="text-xs text-[#9aa0a6] mt-1">Bảng nhiệm vụ độc lập. Tab Học từ và Kiểm tra vẫn hiển thị toàn bộ ${total} từ của bộ.</p></div><button type="button" onclick="openRoadmapModal()" class="px-3 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-[#e3e3e3] cursor-pointer">Cài đặt lộ trình</button></div>
           <div class="grid grid-cols-3 gap-2"><div class="rounded-xl bg-black/20 p-3"><div class="text-[10px] text-[#9aa0a6]">Tổng số từ</div><div class="text-xl font-bold">${total}</div></div><div class="rounded-xl bg-black/20 p-3"><div class="text-[10px] text-[#9aa0a6]">Đã học</div><div class="text-xl font-bold text-emerald-300">${data.learned.length}</div></div><div class="rounded-xl bg-black/20 p-3"><div class="text-[10px] text-[#9aa0a6]">Tiến độ</div><div class="text-xl font-bold text-[#a8c7fa]">${progress}%</div></div></div>
           <div class="h-2 rounded-full bg-white/10 overflow-hidden"><div class="h-full rounded-full bg-[#a8c7fa]" style="width:${progress}%"></div></div>
-          <div class="flex flex-wrap gap-2 text-[11px] text-[#aeb4bd]"><span>📘 ${cfg.newPerDay} từ mới/ngày</span><span>✍️ ${cfg.practicePerDay} từ luyện/ngày</span><span>👀 ${cfg.skimPerDay} từ đọc lướt/ngày</span><span>🔁 ${cfg.intervals.join(' → ')} ngày</span></div>
+          <div class="flex flex-wrap gap-3 text-[11px] text-[#aeb4bd]"><span>${cfg.newPerDay} từ mới/ngày</span><span>${cfg.practicePerDay} từ ôn tập/ngày</span><span>${cfg.skimPerDay} từ nhận diện/ngày</span><span>Chu kỳ ôn: ${cfg.intervals.join(' → ')} ngày</span>${data.pendingRelearn.length ? `<span class="text-amber-300">Đang chờ học lại: ${data.pendingRelearn.length} từ</span>` : ''}</div>
         </div>
         <div><div class="text-sm font-semibold mb-2">Chọn ngày học (có thể học trước)</div><div class="flex gap-2 overflow-x-auto pb-1">${dayButtons}</div></div>
-        <div class="flex flex-wrap items-center justify-between gap-2"><div><div class="font-semibold text-[#e3e3e3]">Kế hoạch ngày ${fmtDateVN(data.targetDate)}</div><div class="text-[11px] text-[#9aa0a6]">${roadmapSelectedOffset === 0 ? 'Nhiệm vụ hôm nay' : `Bạn đang xem trước ${roadmapSelectedOffset} ngày`}. Hoàn thành trước sẽ được tính ngay và rút ngắn phần còn lại.</div></div><span class="text-xs text-[#a8c7fa]">${data.newWords.length + data.practiceWords.length + data.skimWords.length} nhiệm vụ từ</span></div>
-        <div class="grid grid-cols-1 lg:grid-cols-3 gap-3">${roadmapTaskCard('📘 Từ mới cần học', `${cfg.newPerDay} từ/ngày · từ chưa học`, data.newWords, 'new', deck.id, data.targetDate, 'new')}${roadmapTaskCard('✍️ Luyện tập bằng bài tập', `${cfg.practicePerDay} từ/ngày · đến hạn ôn`, data.practiceWords, 'practice', deck.id, data.targetDate, 'practice')}${roadmapTaskCard('👀 Đọc lướt / nhận diện', `${cfg.skimPerDay} từ/ngày · ôn nhẹ`, data.skimWords, 'skim', deck.id, data.targetDate, 'skim')}</div>
-        <div class="rounded-xl bg-white/[0.035] border border-white/10 p-3 text-[11px] text-[#9aa0a6] leading-relaxed"><b class="text-[#d3d5d8]">Cách tính:</b> Từ mới được phân bổ theo số lượng/ngày. Khi hoàn thành nhóm ở bất kỳ ngày nào, các từ đó được ghi nhận ngay và phần từ mới còn lại tự dồn lên trước. Từ đã học được đưa vào chu kỳ ôn tập; hoàn thành bài luyện sẽ chuyển từ sang mốc ôn tiếp theo. Đọc lướt không làm thay đổi chu kỳ ôn.</div>
+        <div class="flex flex-wrap items-center justify-between gap-2"><div><div class="font-semibold text-[#e3e3e3]">Nhiệm vụ ngày ${fmtDateVN(data.targetDate)}</div><div class="text-[11px] text-[#9aa0a6]">${roadmapSelectedOffset === 0 ? 'Nhiệm vụ hôm nay' : `Bạn đang xem trước ${roadmapSelectedOffset} ngày`}. Nhiệm vụ chưa xong sẽ tiếp tục được tính vào ngày sau.</div></div></div>
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-3">${roadmapTaskCard('Học từ mới', `${data.freshWords.length} từ mới${data.relearnWords.length ? ` + ${data.relearnWords.length} từ học lại` : ''} · giao diện tab Học từ`, data.newWords, 'new', deck.id, data.targetDate, 'new')}${roadmapTaskCard('Ôn tập', `tối đa ${cfg.practicePerDay} từ/ngày · giao diện tab Kiểm tra`, data.practiceWords, 'practice', deck.id, data.targetDate, 'practice')}${roadmapTaskCard('Nhận diện từ cũ', `tối đa ${cfg.skimPerDay} từ/ngày · chỉ từ đã qua bài ôn tập · giao diện tab Học từ`, data.skimWords, 'skim', deck.id, data.targetDate, 'skim')}</div>
+        <div class="rounded-xl bg-white/[0.035] border border-white/10 p-3 text-[11px] text-[#9aa0a6] leading-relaxed"><b class="text-[#d3d5d8]">Quy trình:</b> Học từ → Ôn tập (kiểm tra) → Nhận diện. Từ chỉ được sang bước sau khi đã tick học xong và không bị ghim. Từ chưa thuộc, đang ghim hoặc làm sai sẽ quay lại bước Học từ sau ${cfg.intervals[0]} ngày theo chu kỳ lặp lại. Tab Học từ / Kiểm tra vẫn hiển thị toàn bộ từ của bộ.</div>
       </div>`;
     }
-    function completeRoadmapTask(deckId, category, targetDate) {
+    // ================= LỘ TRÌNH: PHIÊN HỌC / ÔN TẬP / NHẬN DIỆN =================
+    // Học từ mới + Nhận diện từ cũ  → dùng lại giao diện tab "Học từ" (Google Note)
+    // Ôn tập                          → dùng lại giao diện tab "Kiểm tra"
+    function roadmapWordsOf(session) {
+      return session.ids.map(id => state.words.find(w => w.id === id)).filter(Boolean);
+    }
+    function roadmapIsRelearn(w) { return Boolean(w.roadmapLearnDueAt || w.roadmapLearnedAt); }
+
+    function openRoadmapSession(deckId, category, targetDate) {
       const deck = state.decks.find(d => d.id === deckId);
       if (!deck) return;
       const data = getRoadmapTasks(deck, roadmapSelectedOffset);
       const key = category === 'new' ? 'newWords' : category === 'practice' ? 'practiceWords' : 'skimWords';
-      const selected = data[key] || [];
-      if (!selected.length) return showToast('Nhóm nhiệm vụ này hiện không có từ cần xử lý.', 'info');
+      const words = data[key] || [];
+      if (!words.length) return;
+      stopTestTimer();
+      noteFullscreen = false;
+      noteSettingsOpen = false;
+      roadmapSession = { deckId, category, targetDate, ids: words.map(w => w.id), ticks: {}, testSnap: null };
+      if (category === 'practice') initRoadmapTest();
+      render();
+    }
+    function leaveRoadmapSession() {
+      roadmapSession = null;
+      noteFullscreen = false;
+      noteSettingsOpen = false;
+      if (testSource === 'roadmap') { stopTestTimer(); testQuestions = []; testSource = 'bank'; }
+    }
+    function closeRoadmapSession() { leaveRoadmapSession(); render(); }
+
+    // ---------- Ôn tập: dựng câu hỏi theo từng từ, chấm theo đúng cách của tab Kiểm tra ----------
+    function buildRoadmapTestQuestions(deck, words) {
+      const base = langBase(deck.lang);
+      return words.map(w => {
+        const ex = String(w.example || '').trim();
+        const looksKo = HANGUL_RE.test(ex);
+        const useExample = ex.length >= 2 && (isKorean(base) ? looksKo : !looksKo);
+        const meaning = String(w.meaning || '').trim();
+        const term = String(w.term || '').trim();
+        return {
+          wordId: w.id,
+          target: useExample ? ex : term,
+          vi: useExample ? `${meaning} (${term})` : (meaning || term),
+          keywordsVi: meaning.toLowerCase().split(/[,;/]/).map(x => x.trim()).filter(Boolean),
+          keywordsTarget: [term]
+        };
+      });
+    }
+    function initRoadmapTest() {
+      stopTestTimer();
+      const deck = getActiveDeck();
+      if (!deck || !roadmapSession) return;
+      if (testCfg.lang !== 'vi-VN') testCfg.lang = langBase(deck.lang);
+      const sn = roadmapSession.testSnap;
+      if (sn && Array.isArray(sn.questions) && sn.questions.length) {
+        testQuestions = sn.questions; testIndex = sn.index; testAnswers = sn.answers; testGradedAll = sn.gradedAll;
+        roadmapSession.testSnap = null;
+      } else {
+        testQuestions = buildRoadmapTestQuestions(deck, roadmapWordsOf(roadmapSession));
+        testIndex = 0;
+        testGradedAll = false;
+        testAnswers = testQuestions.map(() => ({ dictation: '', translation: '', checked: false }));
+      }
+      testSource = 'roadmap';
+      startQuestionTimer();
+    }
+    // Từ nào đạt = chép chính tả ≥ 80% và dịch đạt ý chính (đúng tiêu chí "xanh" trong tab Kiểm tra)
+    function getRoadmapTestResults() {
+      const passed = new Set();
+      testQuestions.forEach((q, idx) => {
+        const ans = testAnswers[idx] || {};
+        if (!ans.checked) return;
+        const exp = testCfg.lang === 'vi-VN' ? q.vi : q.target;
+        const kw = testCfg.lang === 'vi-VN' ? q.keywordsTarget : q.keywordsVi;
+        const d = gradeDictationHTML(ans.dictation || '', exp);
+        const t = gradeTranslation(ans.translation || '', kw);
+        if (d.pct >= 80 && t.ok) passed.add(q.wordId);
+      });
+      return passed;
+    }
+    function buildTestContent(deck, ko, rm) {
+      let content = '';
+      const rmAllChecked = rm && testAnswers.length > 0 && testAnswers.every(a => a.checked);
+      let rmHeader = '';
+      let rmFooter = '';
+      if (rm) {
+        const intervals = getRoadmapSettings(deck).intervals;
+        const dueTxt = fmtDateShort(shiftRoadmapDate(getLocalTodayIso(), intervals[0]));
+        const left = testAnswers.filter(a => !a.checked).length;
+        let sum = '';
+        if (rmAllChecked) {
+          const okSet = getRoadmapTestResults();
+          const okN = testQuestions.filter(q => okSet.has(q.wordId) && !(state.words.find(w => w.id === q.wordId) || {}).pinned).length;
+          sum = `✓ ${okN} từ đạt → tiếp tục theo chu kỳ ôn${testQuestions.length - okN ? `<br>↺ ${testQuestions.length - okN} từ chưa đạt hoặc đang ghim → quay lại bước Học từ (${dueTxt})` : ''}`;
+        } else {
+          sum = `Còn ${left} câu chưa kiểm tra đáp án.`;
+        }
+        rmHeader = `<button type="button" onclick="closeRoadmapSession()" class="text-sm text-[#a8c7fa] cursor-pointer mb-3">← Quay lại lộ trình</button>`;
+        rmFooter = `<div class="mt-4 space-y-2"><button type="button" ${rmAllChecked ? '' : 'disabled'} onclick="finishRoadmapTest()" class="w-full rounded-xl bg-[#a8c7fa] text-[#062e6f] py-3 font-semibold disabled:opacity-40 cursor-pointer">Hoàn thành ôn tập ${testQuestions.length} từ</button><div class="text-[11.5px] text-[#9aa0a6] leading-relaxed text-center">${sum}</div></div>`;
+      }
+        const q = testQuestions[testIndex] || testQuestions[0];
+        const ans = testAnswers[testIndex] || { dictation: '', translation: '', checked: false };
+        const speakText = testCfg.lang === 'vi-VN' ? q.vi : q.target;
+        const expectedDictation = testCfg.lang === 'vi-VN' ? q.vi : q.target;
+        const expectedKeywords = testCfg.lang === 'vi-VN' ? q.keywordsTarget : q.keywordsVi;
+        const mm = String(Math.floor(testTimeLeft / 60)).padStart(2, '0');
+        const ss = String(testTimeLeft % 60).padStart(2, '0');
+        const dirLabel = testCfg.lang === 'vi-VN'
+          ? (ko ? 'Nghe Việt → chép Việt & dịch Hàn' : 'Nghe Việt → chép Việt & dịch Anh')
+          : (ko ? 'Nghe Hàn → chép Hàn & dịch Việt' : 'Nghe Anh → chép Anh & dịch Việt');
+
+        let gradingHTML = '';
+        if (ans.checked) {
+          const dictRes = gradeDictationHTML(ans.dictation, expectedDictation);
+          const transRes = gradeTranslation(ans.translation, expectedKeywords);
+          gradingHTML = `
+            <div class="p-4 rounded-xl bg-black/35 border ${dictRes.pct >= 80 && transRes.ok ? 'border-emerald-500/40' : 'border-red-500/35'} space-y-3 text-sm">
+              <div class="flex items-center justify-between">
+                <span class="font-semibold ${dictRes.pct >= 80 ? 'text-emerald-400' : 'text-red-400'}">
+                  ${dictRes.pct === 100 ? '✓ Chép chính tả chính xác 100%' : `Chép chính tả: ${dictRes.pct}% (Đỏ = sai, Xanh = đúng)`}
+                </span>
+              </div>
+              <div class="leading-relaxed flex flex-wrap gap-1.5">${dictRes.html}</div>
+              <div class="pt-2 border-t border-white/10 text-xs flex flex-wrap items-center justify-between gap-2">
+                <span class="${transRes.ok ? 'text-emerald-400' : 'text-red-400'} font-medium">
+                  ${transRes.ok ? '✓ Phần dịch đạt ý chính' : '✕ Phần dịch chưa sát nghĩa hoặc còn thiếu ý'}
+                </span>
+                <span class="text-[#9aa0a6]">Gợi ý đáp án: <b class="text-[#d3d5d8]">${escHtml(testCfg.lang === 'vi-VN' ? q.target : q.vi)}</b></span>
+              </div>
+            </div>
+          `;
+        }
+
+        content = `
+          ${rm ? rmHeader : renderAdaptBanner(deck)}
+          <div class="glass-card rounded-2xl p-5 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-white/10">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-xs font-semibold px-2.5 py-1 rounded-full bg-[#a8c7fa]/15 text-[#a8c7fa]">Câu ${testIndex + 1} / ${testQuestions.length}</span>
+                <span class="text-[11px] px-2 py-0.5 rounded-full bg-white/5 border border-white/10 text-[#9aa0a6]">${escHtml(deck.level)} • ${escHtml(dirLabel)}</span>
+                ${testCfg.useTimer ? `<span class="text-xs px-2.5 py-1 rounded-full bg-white/5 border border-white/10">⏱️ <span id="test-timer-display" class="font-mono font-semibold text-[#a8c7fa]">${mm}:${ss}</span></span>` : ''}
+              </div>
+              <button type="button" onclick="openTestSettings()" class="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium flex items-center gap-1.5 cursor-pointer">
+                <span>⚙️</span><span>Cài đặt</span>
+              </button>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2.5">
+              <button type="button" onclick="speak('${escJs(speakText)}', '${testCfg.lang}', ttsPrefs.rateNormal)" class="px-4 py-2.5 rounded-xl bg-[#a8c7fa]/20 text-[#a8c7fa] hover:bg-[#a8c7fa]/30 text-sm font-medium flex items-center gap-2 cursor-pointer">
+                <span>🔊</span><span>Nghe đọc</span>
+              </button>
+              <button type="button" onclick="speak('${escJs(speakText)}', '${testCfg.lang}', ttsPrefs.rateSlow)" class="px-4 py-2.5 rounded-xl bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 border border-emerald-400/25 text-sm font-medium flex items-center gap-2 cursor-pointer" title="Đọc chậm giống Duolingo">
+                <span>🐢</span><span>Đọc chậm</span>
+              </button>
+            </div>
+
+            <div class="space-y-3">
+              <textarea id="inp-dictation" rows="2" placeholder="1. Chép lại chính xác câu ${testCfg.lang === 'vi-VN' ? 'tiếng Việt' : (ko ? 'tiếng Hàn' : 'tiếng Anh')} bạn vừa nghe..." class="w-full bg-black/35 border border-white/10 rounded-xl p-3 text-sm focus:outline-none focus:border-[#a8c7fa]">${escHtml(ans.dictation)}</textarea>
+              <textarea id="inp-translation" rows="2" placeholder="2. Dịch sang ${testCfg.lang === 'vi-VN' ? (ko ? 'tiếng Hàn' : 'tiếng Anh') : 'tiếng Việt'}..." class="w-full bg-black/35 border border-white/10 rounded-xl p-3 text-sm focus:outline-none focus:border-[#a8c7fa]">${escHtml(ans.translation)}</textarea>
+            </div>
+
+            ${gradingHTML}
+
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div class="flex gap-2">
+                ${testIndex > 0 ? `<button type="button" onclick="prevTestQuestion()" class="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium cursor-pointer">← Câu trước</button>` : ''}
+                ${testCfg.mode === 'single' && !ans.checked ? `<button type="button" onclick="checkCurrentTestQuestion()" class="px-5 py-2 rounded-xl bg-[#a8c7fa] text-[#062e6f] text-sm font-semibold hover:opacity-90 cursor-pointer">Kiểm tra đáp án</button>` : ''}
+                ${testCfg.mode === 'all' && !testGradedAll ? `<button type="button" onclick="submitAllTestQuestions()" class="px-5 py-2 rounded-xl bg-emerald-400 text-[#052e16] text-sm font-semibold cursor-pointer">Nộp toàn bộ bài</button>` : ''}
+              </div>
+              <div class="flex gap-2">
+                ${testIndex < testQuestions.length - 1 ? `<button type="button" onclick="nextTestQuestion()" class="px-4 py-2 rounded-xl bg-[#a8c7fa]/20 text-[#a8c7fa] hover:bg-[#a8c7fa]/30 text-sm font-semibold cursor-pointer">Câu tiếp theo →</button>` : (rm ? '' : `<button type="button" onclick="initTestSession(); render()" class="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium cursor-pointer">🔄 Làm lại bài mới</button>`)}
+              </div>
+            </div>
+          </div>
+          ${rmFooter}
+        `;
+      
+      return content;
+    }
+    function renderRoadmapTestSession(deck) {
+      if (testSource !== 'roadmap' || !testQuestions.length) initRoadmapTest();
+      return buildTestContent(deck, isKorean(langBase(deck.lang)), true);
+    }
+
+    // ---------- Học từ mới / Nhận diện: giao diện Google Note giống tab Học từ ----------
+    function toggleRoadmapTick(id) {
+      if (!roadmapSession) return;
+      roadmapSession.ticks[id] = !roadmapSession.ticks[id];
+      render();
+    }
+    function resetRoadmapTicks() {
+      if (!roadmapSession) return;
+      roadmapSession.ticks = {};
+      noteSettingsOpen = false;
+      render();
+    }
+    function renderRoadmapNoteSession(deck, isFs) {
+      const sess = roadmapSession;
+      const words = roadmapWordsOf(sess);
+      const isSkim = sess.category === 'skim';
+      const intervals = getRoadmapSettings(deck).intervals;
+      const today = getLocalTodayIso();
+      const dueTxt = fmtDateShort(shiftRoadmapDate(today, intervals[0]));
+      const items = words.map(w => ({ word: w, checked: Boolean(sess.ticks[w.id]) }));
+      const unchecked = items.filter(it => !it.checked);
+      const checked = items.filter(it => it.checked);
+      const relearnWords = isSkim ? [] : words.filter(roadmapIsRelearn);
+      const freshWords = isSkim ? [] : words.filter(w => !roadmapIsRelearn(w));
+      const pills = [];
+      if (isSkim) {
+        pills.push(`<span class="gn-date-pill gn-date-pill-review ${items.length && !unchecked.length ? 'done' : ''}">Nhận diện (${words.length})</span>`);
+      } else {
+        if (freshWords.length) pills.push(`<span class="gn-date-pill gn-date-pill-new ${freshWords.every(w => sess.ticks[w.id]) ? 'done' : ''}">${fmtDateShort(sess.targetDate)} mới (${freshWords.length})</span>`);
+        if (relearnWords.length) pills.push(`<span class="gn-date-pill gn-date-pill-review ${relearnWords.every(w => sess.ticks[w.id]) ? 'done' : ''}">Học lại (${relearnWords.length})</span>`);
+      }
+      const tagOf = w => isSkim ? `ôn ${fmtDateShort(w.addedAt)}` : (roadmapIsRelearn(w) ? 'học lại' : fmtDateShort(w.addedAt));
+      const rowOf = it => renderGoogleNoteRow(it.word, deck.lang, !isSkim && !roadmapIsRelearn(it.word), it.checked, { session: true, tag: tagOf(it.word) });
+
+      const passN = items.filter(it => it.checked && !it.word.pinned).length;
+      const backN = items.length - passN;
+      const finishLabel = isSkim ? `Hoàn thành nhận diện ${items.length} từ` : `Hoàn thành học ${items.length} từ`;
+      const passTxt = isSkim ? 'ghi nhận đã nhận diện' : 'sang bước Ôn tập theo chu kỳ lặp lại';
+      const finishBar = `
+        <div class="${isFs ? 'px-4 sm:px-5 pt-3' : ''} space-y-2">
+          <button type="button" onclick="finishRoadmapNoteSession()" class="w-full rounded-xl bg-[#a8c7fa] text-[#062e6f] py-3 font-semibold cursor-pointer">${finishLabel}</button>
+          <div class="text-[11.5px] text-[#9aa0a6] leading-relaxed text-center">✓ ${passN} từ đã tick &amp; không ghim → ${passTxt}${backN ? `<br>↺ ${backN} từ chưa tick hoặc đang ghim → quay lại bước Học từ (${dueTxt})` : ''}</div>
+        </div>`;
+
+      const themeClass = state.notePrefs.theme === 'dark' ? 'gn-dark' : 'gn-light';
+      const fsClass = isFs ? 'gn-fullscreen' : '';
+      const fsIcon = isFs
+        ? `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 14 10 14 10 20"></polyline><polyline points="20 10 14 10 14 4"></polyline><line x1="14" y1="10" x2="21" y2="3"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>`
+        : `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>`;
+
+      const sheet = `
+        <div class="gn-sheet ${themeClass} ${fsClass}">
+          <div class="${isFs ? 'gn-fullscreen-header' : ''} px-4 sm:px-5 pt-4 pb-2.5 flex items-start justify-between gap-3">
+            <div class="space-y-1.5 min-w-0">
+              <div class="flex items-center gap-2">
+                ${isFs ? `<button type="button" onclick="toggleNoteFullscreen()" class="gn-action-link text-[17px] leading-none mr-1" title="Quay lại">←</button>` : ''}
+                <h2 class="text-[18px] font-medium tracking-tight leading-snug m-0">${fmtDateVN(sess.targetDate)}</h2>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5">${pills.join('')}</div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <span class="gn-muted text-[12.5px] tabular-nums mr-0.5" title="Số từ còn lại / tổng số từ">${unchecked.length}/${items.length}</span>
+              <button type="button" onclick="toggleNoteFullscreen()" class="gn-icon-btn" title="${isFs ? 'Thu nhỏ (Esc)' : 'Mở toàn màn hình'}" aria-label="${isFs ? 'Thu nhỏ' : 'Toàn màn hình'}">${fsIcon}</button>
+            </div>
+          </div>
+
+          <div class="py-1.5">
+            ${unchecked.length
+              ? unchecked.map(rowOf).join('')
+              : `<div class="px-4 sm:px-5 py-3 gn-muted text-[14px]">Đã tick hết ${items.length} từ.</div>`}
+          </div>
+
+          ${checked.length > 0 ? `
+            <div class="border-t gn-divider pt-2 pb-1">
+              <button type="button" onclick="toggleNoteShowCompleted()" class="w-full px-4 sm:px-5 py-1.5 text-left gn-muted text-[13px] flex items-center gap-2 bg-transparent border-0 cursor-pointer">
+                <span class="text-[11px] inline-block transition-transform ${state.notePrefs.showCompleted ? 'rotate-90' : ''}">›</span>
+                <span>${checked.length} mục đã hoàn thành</span>
+              </button>
+              ${state.notePrefs.showCompleted ? `<div class="pt-0.5 pb-1">${checked.map(rowOf).join('')}</div>` : ''}
+            </div>
+          ` : ''}
+
+          <div class="px-3 sm:px-4 pt-1 pb-2.5 flex items-center justify-between">
+            <span class="gn-muted text-[11px] pl-1 select-none">${escHtml(deck.level)}</span>
+            <div id="gn-settings-wrap" class="relative" onclick="event.stopPropagation()">
+              <button type="button" onclick="toggleNoteSettings(event)" class="gn-icon-btn ${noteSettingsOpen ? 'active' : ''}" title="Cài đặt ghi chú" aria-label="Cài đặt ghi chú" aria-expanded="${noteSettingsOpen ? 'true' : 'false'}">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="3"></circle>
+                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+                </svg>
+              </button>
+              ${noteSettingsOpen ? `
+                <div class="gn-menu" role="menu">
+                  <button type="button" class="gn-menu-item" role="menuitemcheckbox" aria-checked="${state.notePrefs.showMeaning ? 'true' : 'false'}" onclick="toggleNoteMeaning()">
+                    <span>Hiện nghĩa</span>
+                    <span class="gn-switch ${state.notePrefs.showMeaning ? 'on' : ''}"></span>
+                  </button>
+                  <button type="button" class="gn-menu-item" role="menuitemcheckbox" aria-checked="${state.notePrefs.theme === 'dark' ? 'true' : 'false'}" onclick="toggleNoteTheme()">
+                    <span>Nền tối</span>
+                    <span class="gn-switch ${state.notePrefs.theme === 'dark' ? 'on' : ''}"></span>
+                  </button>
+                  ${checked.length > 0 ? `
+                    <div class="gn-menu-divider"></div>
+                    <button type="button" class="gn-menu-item" role="menuitem" onclick="resetRoadmapTicks()">
+                      <span>Bỏ tick hết</span>
+                      <span class="gn-muted text-[12px]">${checked.length}</span>
+                    </button>
+                  ` : ''}
+                  <div class="gn-menu-divider"></div>
+                  <div class="px-3.5 py-1.5 text-[11.5px] gn-muted leading-snug">Tick = đã thuộc. Bấm vào từ để xem ví dụ, nghe đọc hoặc ghim.</div>
+                </div>
+              ` : ''}
+            </div>
+          </div>
+          ${isFs ? finishBar : ''}
+        </div>`;
+
+      if (isFs) return sheet;
+      return `
+        <div class="max-w-xl mx-auto space-y-3">
+          <button type="button" onclick="closeRoadmapSession()" class="text-sm text-[#a8c7fa] cursor-pointer">← Quay lại lộ trình</button>
+          ${sheet}
+          ${finishBar}
+        </div>`;
+    }
+    function renderRoadmapSession(deck) {
+      if (roadmapSession.category === 'practice') return renderRoadmapTestSession(deck);
+      return renderRoadmapNoteSession(deck, noteFullscreen);
+    }
+
+    // ---------- Chốt kết quả: từ đạt → bước kế tiếp · từ chưa thuộc/ghim/sai → quay lại Học từ ----------
+    function finishRoadmapNoteSession() {
+      const sess = roadmapSession;
+      if (!sess) return;
+      const deck = state.decks.find(d => d.id === sess.deckId);
+      if (!deck) return;
+      const passed = new Set(sess.ids.filter(id => sess.ticks[id]));
+      concludeRoadmapSession(deck, sess.category, sess.ids, passed);
+    }
+    function finishRoadmapTest() {
+      const sess = roadmapSession;
+      if (!sess || sess.category !== 'practice') return;
+      const deck = state.decks.find(d => d.id === sess.deckId);
+      if (!deck) return;
+      saveCurrentTestInputs();
+      if (!testAnswers.length || !testAnswers.every(a => a.checked)) {
+        showToast('Hãy bấm “Kiểm tra đáp án” hết các câu rồi mới hoàn thành nhé.', 'info');
+        return;
+      }
+      concludeRoadmapSession(deck, 'practice', sess.ids, getRoadmapTestResults());
+    }
+    function concludeRoadmapSession(deck, category, ids, passedSet) {
       const today = getLocalTodayIso();
       const intervals = getRoadmapSettings(deck).intervals;
-      selected.forEach(w => {
-        if (category === 'new') {
-          w.roadmapLearnedAt = today;
-          w.roadmapReviewStage = 0;
-          w.roadmapNextReviewAt = shiftRoadmapDate(today, intervals[0]);
-        } else if (category === 'practice') {
-          const nextStage = Math.min((Number(w.roadmapReviewStage) || 0) + 1, intervals.length - 1);
-          w.roadmapReviewStage = nextStage;
-          w.roadmapNextReviewAt = shiftRoadmapDate(today, intervals[nextStage]);
-          w.roadmapLastPracticeAt = today;
+      const now = Date.now();
+      let passed = 0, back = 0;
+      ids.forEach(id => {
+        const w = state.words.find(x => x.id === id);
+        if (!w) return;
+        const ok = passedSet.has(id) && !w.pinned;
+        if (ok) {
+          passed++;
+          if (category === 'new') {
+            w.roadmapLearnedAt = today;
+            w.roadmapReviewStage = 0;
+            w.roadmapNextReviewAt = shiftRoadmapDate(today, intervals[0]);
+            delete w.roadmapLearnDueAt;
+            delete w.roadmapLastPracticeAt;
+            delete w.roadmapLastSkimAt;
+          } else if (category === 'practice') {
+            const nextStage = Math.min((Number(w.roadmapReviewStage) || 0) + 1, intervals.length - 1);
+            w.roadmapReviewStage = nextStage;
+            w.roadmapNextReviewAt = shiftRoadmapDate(today, intervals[nextStage]);
+            w.roadmapLastPracticeAt = today;
+          } else {
+            w.roadmapLastSkimAt = today;
+          }
         } else {
-          w.roadmapLastSkimAt = today;
+          back++;
+          delete w.roadmapLearnedAt;
+          delete w.roadmapNextReviewAt;
+          delete w.roadmapLastPracticeAt;
+          delete w.roadmapLastSkimAt;
+          w.roadmapReviewStage = 0;
+          w.roadmapLearnDueAt = shiftRoadmapDate(today, intervals[0]);
+          w.roadmapLapses = (Number(w.roadmapLapses) || 0) + 1;
         }
+        w.updatedAt = now;
       });
       saveState();
-      showToast(`Đã ghi nhận ${selected.length} từ. Lộ trình còn lại đã được cập nhật.`, 'ok');
+      leaveRoadmapSession();
+      const lead = category === 'new'
+        ? `Học từ: ${passed}/${ids.length} từ đã thuộc → sang bước Ôn tập`
+        : category === 'practice'
+          ? `Ôn tập: ${passed}/${ids.length} từ đạt`
+          : `Nhận diện: ${passed}/${ids.length} từ nhớ tốt`;
+      const tail = back ? ` · ${back} từ quay lại bước Học từ (${fmtDateShort(shiftRoadmapDate(today, intervals[0]))})` : '';
+      showToast(lead + tail, back ? 'info' : 'ok', 6000);
+      if (deck.pledge && deck.pledge.on && !deck.pledge.unlockedAt && isPledgeUnlocked(deck)) {
+        showToast('🎉 Hoàn thành bộ từ! Mật khẩu Cam kết học tập đã được mở khóa.', 'ok', 8000);
+      }
       render();
+    }
+
+    // ================= CAM KẾT HỌC TẬP =================
+    // Bật → sinh 1 mật khẩu ngẫu nhiên, chỉ hiện đúng 1 lần (rời tab/tải lại là chỉ còn dấu sao).
+    // Chỉ xem lại được khi cả bộ từ đã hoàn thành quy trình lộ trình.
+    function generatePledgeSecret() {
+      const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+      const buf = new Uint32Array(36);
+      crypto.getRandomValues(buf);
+      return 'ghp_' + Array.from(buf, n => chars[n % chars.length]).join('');
+    }
+    // Từ "hoàn thành" = đã học, không ghim, đã qua bài ôn tập và đã đi hết chu kỳ lặp lại (bậc ôn cuối cùng)
+    function pledgeProgress(deck) {
+      const lastStage = getRoadmapSettings(deck).intervals.length - 1;
+      const words = state.words.filter(w => w.deckId === deck.id);
+      const done = words.filter(w => w.roadmapLearnedAt && !w.pinned && w.roadmapLastPracticeAt && (Number(w.roadmapReviewStage) || 0) >= lastStage).length;
+      return { total: words.length, done };
+    }
+    function isPledgeUnlocked(deck) {
+      const p = deck.pledge;
+      if (!p || !p.on) return false;
+      if (p.unlockedAt) return true;
+      const { total, done } = pledgeProgress(deck);
+      if (total > 0 && done === total) { p.unlockedAt = Date.now(); saveState(); return true; }
+      return false;
+    }
+    function pledgeTurnOn() {
+      const deck = getActiveDeck();
+      if (!deck || (deck.pledge && deck.pledge.on)) return;
+      if (!confirm('Bật Cam kết học tập?\n\nMật khẩu chỉ hiện ĐÚNG 1 LẦN ngay sau khi bật. Rời tab là chỉ còn dấu sao, và không thể tắt hay xem lại cho đến khi bạn hoàn thành cả bộ từ.')) return;
+      deck.pledge = { on: true, secret: generatePledgeSecret(), createdAt: Date.now(), unlockedAt: 0 };
+      pledgeRevealNow = deck.id;
+      saveState();
+      render();
+    }
+    function pledgeTurnOff() {
+      const deck = getActiveDeck();
+      if (!deck || !isPledgeUnlocked(deck)) return;
+      if (!confirm('Tắt cam kết và xóa mật khẩu này? Bạn có thể bật lại để nhận mật khẩu mới.')) return;
+      deck.pledge = null;
+      pledgeRevealNow = null;
+      saveState();
+      render();
+    }
+    async function pledgeCopy() {
+      const deck = getActiveDeck();
+      const p = deck && deck.pledge;
+      if (!p || !p.on || !(pledgeRevealNow === deck.id || isPledgeUnlocked(deck))) return;
+      try {
+        await navigator.clipboard.writeText(p.secret);
+      } catch (e) {
+        const ta = document.createElement('textarea');
+        ta.value = p.secret; ta.style.position = 'fixed'; ta.style.opacity = '0';
+        document.body.appendChild(ta); ta.select();
+        try { document.execCommand('copy'); } catch (e2) {}
+        document.body.removeChild(ta);
+      }
+      showToast('Đã copy mật khẩu cam kết.', 'ok', 1800);
+    }
+    function renderPledgeTab(deck) {
+      const p = deck.pledge;
+      const box = 'rounded-2xl border border-white/10 bg-white/[0.03] p-4 sm:p-5 space-y-4';
+      const head = `<div><div class="font-semibold text-xl text-[#e3e3e3]">🔒 Cam kết học tập</div><p class="text-xs text-[#9aa0a6] mt-1 leading-relaxed">Bật để nhận một mật khẩu ngẫu nhiên, chỉ hiện đúng 1 lần. Bạn chỉ xem lại được khi đã hoàn thành cả bộ từ này.</p></div>`;
+      if (!p || !p.on) {
+        return `<div class="max-w-xl mx-auto space-y-4"><div class="${box}">${head}
+          <button type="button" onclick="pledgeTurnOn()" class="w-full rounded-xl bg-[#a8c7fa] text-[#062e6f] py-3 font-semibold cursor-pointer">Bật cam kết</button></div></div>`;
+      }
+      const unlocked = isPledgeUnlocked(deck);
+      const revealing = pledgeRevealNow === deck.id;
+      const { total, done } = pledgeProgress(deck);
+      const pct = total ? Math.round(done / total * 100) : 0;
+      const copyBtn = `<button type="button" onclick="pledgeCopy()" class="shrink-0 px-4 py-2.5 rounded-xl bg-[#a8c7fa] text-[#062e6f] text-sm font-semibold cursor-pointer">Copy</button>`;
+      const secretRow = (text) => `<div class="flex items-center gap-2"><div class="flex-1 min-w-0 rounded-xl bg-black/40 border border-white/10 px-3 py-2.5 font-mono text-[13px] break-all select-all">${text}</div>${copyBtn}</div>`;
+      let body = '';
+      if (unlocked) {
+        body = `<div class="rounded-xl bg-emerald-500/10 border border-emerald-400/25 p-3 text-sm text-emerald-200">🎉 Bạn đã hoàn thành bộ từ. Mật khẩu đã được mở khóa.</div>
+          ${secretRow(escHtml(p.secret))}
+          <button type="button" onclick="pledgeTurnOff()" class="w-full rounded-xl bg-white/10 hover:bg-white/15 py-2.5 text-sm cursor-pointer">Tắt cam kết &amp; xóa mật khẩu</button>`;
+      } else if (revealing) {
+        body = `<div class="rounded-xl bg-amber-500/10 border border-amber-400/30 p-3 text-sm text-amber-200 leading-relaxed">⚠️ Mật khẩu chỉ hiện <b>đúng 1 lần</b> này. Hãy copy và cất ở nơi bạn không tự mở ra được. Rời tab là chỉ còn dấu sao.</div>
+          ${secretRow(escHtml(p.secret))}`;
+      } else {
+        body = `${`<div class="flex items-center gap-2"><div class="flex-1 min-w-0 rounded-xl bg-black/40 border border-white/10 px-3 py-2.5 font-mono text-[13px] tracking-widest break-all text-[#9aa0a6]">${'*'.repeat(p.secret.length)}</div><div class="shrink-0 px-4 py-2.5 rounded-xl bg-white/5 text-sm text-[#9aa0a6]">🔒</div></div>`}
+          <div class="space-y-1.5"><div class="flex justify-between text-xs text-[#9aa0a6]"><span>Tiến độ hoàn thành bộ từ</span><span class="tabular-nums">${done}/${total} từ · ${pct}%</span></div>
+          <div class="h-2 rounded-full bg-white/10 overflow-hidden"><div class="h-full rounded-full bg-[#a8c7fa]" style="width:${pct}%"></div></div></div>
+          <div class="text-[11.5px] text-[#9aa0a6] leading-relaxed">Một từ tính là hoàn thành khi đã học xong, không bị ghim và đã qua bài ôn tập ở bậc cuối của chu kỳ lặp lại (${getRoadmapSettings(deck).intervals.join(' → ')} ngày). Thêm từ mới vào bộ trước khi xong sẽ kéo dài cam kết.</div>`;
+      }
+      return `<div class="max-w-xl mx-auto space-y-4"><div class="${box}">${head}${body}</div></div>`;
     }
 
     // ================= ROADMAP MODAL =================
@@ -5265,6 +5743,8 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
     // ================= TEST TAB (Đồng bộ ngôn ngữ & 6 cấp độ) =================
     function initTestSession() {
       stopTestTimer();
+      if (activeTab === 'roadmap' && roadmapSession && roadmapSession.category === 'practice') { initRoadmapTest(); return; }
+      testSource = 'bank';
       const deck = getActiveDeck();
       const base = langBase(deck?.lang);
       const lvl = deck?.level || getLevelsForLang(base)[0];
@@ -5399,7 +5879,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       render();
     }
     function finalizeTestScores() {
-      if (!testQuestions.length) return;
+      if (!testQuestions.length || testSource === 'roadmap') return;
       let totalPct = 0;
       testQuestions.forEach((q, idx) => {
         const ans = testAnswers[idx] || {};
@@ -6196,19 +6676,19 @@ Chỉ trả về câu thoại của AI, không giải thích.`;
     }
 
     // ================= RENDER GOOGLE NOTE (Tab Học từ — Sửa triệt để UI!) =================
-    function renderGoogleNoteRow(w, deckLang, isToday, checked) {
+    function renderGoogleNoteRow(w, deckLang, isToday, checked, opts = {}) {
       const lang = langBase(deckLang);
       const expanded = Boolean(noteExpanded[w.id]);
       const showMeaning = state.notePrefs.showMeaning;
-      const dateTag = isToday ? fmtDateShort(w.addedAt) : `ôn ${fmtDateShort(w.addedAt)}`;
+      const dateTag = opts.tag || (isToday ? fmtDateShort(w.addedAt) : `ôn ${fmtDateShort(w.addedAt)}`);
 
       return `
         <div class="gn-row px-4 sm:px-5 py-2.5">
           <div class="flex items-start gap-3">
-            <input type="checkbox" class="gn-checkbox mt-[3px]" ${checked ? 'checked' : ''} onchange="toggleNoteDone('${escJs(w.id)}')" aria-label="Đánh dấu đã học ${escHtml(w.term)}" />
+            <input type="checkbox" class="gn-checkbox mt-[3px]" ${checked ? 'checked' : ''} onchange="${opts.session ? `toggleRoadmapTick('${escJs(w.id)}')` : `toggleNoteDone('${escJs(w.id)}')`}" aria-label="Đánh dấu đã học ${escHtml(w.term)}" />
             <button type="button" onclick="toggleNoteExpand('${escJs(w.id)}')" class="flex-1 text-left flex items-baseline justify-between gap-3 bg-transparent border-0 p-0 cursor-pointer leading-snug min-w-0">
               <span class="text-[15.5px] break-words ${checked ? 'gn-done-text' : ''}">
-                ${w.pinned && !checked ? `<span class="gn-pin-dot" title="Đang ghim"></span>` : ''}<span>${escHtml(w.term)}</span>${showMeaning && w.meaning ? `<span class="gn-muted text-[14px]"> : ${escHtml(w.meaning)}</span>` : ''}
+                ${w.pinned && (opts.session || !checked) ? `<span class="gn-pin-dot" title="Đang ghim"></span>` : ''}<span>${escHtml(w.term)}</span>${showMeaning && w.meaning ? `<span class="gn-muted text-[14px]"> : ${escHtml(w.meaning)}</span>` : ''}
               </span>
               <span class="gn-muted text-[11.5px] shrink-0 select-none ${checked ? 'line-through opacity-60' : 'opacity-75'}">${escHtml(dateTag)}</span>
             </button>
@@ -6472,14 +6952,18 @@ Chỉ trả về câu thoại của AI, không giải thích.`;
       if (activeTab === 'learn' && noteFullscreen) {
         return renderGoogleNoteView(deck, allWords);
       }
+      if (activeTab === 'roadmap' && noteFullscreen && roadmapSession && roadmapSession.deckId === deck.id && roadmapSession.category !== 'practice') {
+        return renderRoadmapNoteSession(deck, true);
+      }
 
       const tabs = [
         { id: 'overview', label: '📂 Bộ từ' },
-        { id: 'roadmap', label: '🗺️ Lộ trình' },
+        { id: 'roadmap', label: 'Lộ trình' },
         { id: 'learn', label: '📝 Học từ' },
         { id: 'test', label: '🎧 Kiểm tra' },
         { id: 'exercise', label: '✍️ Bài tập' },
-        { id: 'speaking', label: '🎙️ Luyện nói' }
+        { id: 'speaking', label: '🎙️ Luyện nói' },
+        { id: 'pledge', label: '🔒 Cam kết học tập' }
       ];
 
       let content = '';
@@ -6507,7 +6991,7 @@ Chỉ trả về câu thoại của AI, không giải thích.`;
               <button type="button" onclick="toggleOverviewEditMode()" class="px-3 py-1.5 rounded-lg border font-medium cursor-pointer ${overviewEditMode ? 'bg-amber-400 text-[#451a03] border-amber-300 font-semibold' : 'bg-white/5 hover:bg-white/10 border-white/10 text-[#e3e3e3]'}">
                 ${overviewEditMode ? '✓ Xong chỉnh sửa' : '✏️ Chỉnh sửa'}
               </button>
-              <button type="button" onclick="openRoadmapModal()" class="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[#e3e3e3] cursor-pointer">🗺️ Lộ trình (${deck.perDay || 5}/ngày)</button>
+              <button type="button" onclick="openRoadmapModal()" class="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[#e3e3e3] cursor-pointer">Lộ trình (${deck.perDay || 5}/ngày)</button>
               <select onchange="sortBy=this.value; render()" class="bg-black/40 border border-white/10 rounded-lg px-2.5 py-1.5 text-xs">
                 <option value="addedAt" ${sortBy === 'addedAt' ? 'selected' : ''}>Phân theo ngày</option>
                 <option value="name" ${sortBy === 'name' ? 'selected' : ''}>Tên A-Z</option>
@@ -6551,82 +7035,12 @@ Chỉ trả về câu thoại của AI, không giải thích.`;
       }
 
       else if (activeTab === 'test') {
-        if (!testQuestions.length) initTestSession();
-        const q = testQuestions[testIndex] || testQuestions[0];
-        const ans = testAnswers[testIndex] || { dictation: '', translation: '', checked: false };
-        const speakText = testCfg.lang === 'vi-VN' ? q.vi : q.target;
-        const expectedDictation = testCfg.lang === 'vi-VN' ? q.vi : q.target;
-        const expectedKeywords = testCfg.lang === 'vi-VN' ? q.keywordsTarget : q.keywordsVi;
-        const mm = String(Math.floor(testTimeLeft / 60)).padStart(2, '0');
-        const ss = String(testTimeLeft % 60).padStart(2, '0');
-        const dirLabel = testCfg.lang === 'vi-VN'
-          ? (ko ? 'Nghe Việt → chép Việt & dịch Hàn' : 'Nghe Việt → chép Việt & dịch Anh')
-          : (ko ? 'Nghe Hàn → chép Hàn & dịch Việt' : 'Nghe Anh → chép Anh & dịch Việt');
+        if (!testQuestions.length || testSource !== 'bank') initTestSession();
+        content = buildTestContent(deck, ko, false);
+      }
 
-        let gradingHTML = '';
-        if (ans.checked) {
-          const dictRes = gradeDictationHTML(ans.dictation, expectedDictation);
-          const transRes = gradeTranslation(ans.translation, expectedKeywords);
-          gradingHTML = `
-            <div class="p-4 rounded-xl bg-black/35 border ${dictRes.pct >= 80 && transRes.ok ? 'border-emerald-500/40' : 'border-red-500/35'} space-y-3 text-sm">
-              <div class="flex items-center justify-between">
-                <span class="font-semibold ${dictRes.pct >= 80 ? 'text-emerald-400' : 'text-red-400'}">
-                  ${dictRes.pct === 100 ? '✓ Chép chính tả chính xác 100%' : `Chép chính tả: ${dictRes.pct}% (Đỏ = sai, Xanh = đúng)`}
-                </span>
-              </div>
-              <div class="leading-relaxed flex flex-wrap gap-1.5">${dictRes.html}</div>
-              <div class="pt-2 border-t border-white/10 text-xs flex flex-wrap items-center justify-between gap-2">
-                <span class="${transRes.ok ? 'text-emerald-400' : 'text-red-400'} font-medium">
-                  ${transRes.ok ? '✓ Phần dịch đạt ý chính' : '✕ Phần dịch chưa sát nghĩa hoặc còn thiếu ý'}
-                </span>
-                <span class="text-[#9aa0a6]">Gợi ý đáp án: <b class="text-[#d3d5d8]">${escHtml(testCfg.lang === 'vi-VN' ? q.target : q.vi)}</b></span>
-              </div>
-            </div>
-          `;
-        }
-
-        content = `
-          ${renderAdaptBanner(deck)}
-          <div class="glass-card rounded-2xl p-5 space-y-4">
-            <div class="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-white/10">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="text-xs font-semibold px-2.5 py-1 rounded-full bg-[#a8c7fa]/15 text-[#a8c7fa]">Câu ${testIndex + 1} / ${testQuestions.length}</span>
-                <span class="text-[11px] px-2 py-0.5 rounded-full bg-white/5 border border-white/10 text-[#9aa0a6]">${escHtml(deck.level)} • ${escHtml(dirLabel)}</span>
-                ${testCfg.useTimer ? `<span class="text-xs px-2.5 py-1 rounded-full bg-white/5 border border-white/10">⏱️ <span id="test-timer-display" class="font-mono font-semibold text-[#a8c7fa]">${mm}:${ss}</span></span>` : ''}
-              </div>
-              <button type="button" onclick="openTestSettings()" class="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium flex items-center gap-1.5 cursor-pointer">
-                <span>⚙️</span><span>Cài đặt</span>
-              </button>
-            </div>
-
-            <div class="flex flex-wrap items-center gap-2.5">
-              <button type="button" onclick="speak('${escJs(speakText)}', '${testCfg.lang}', ttsPrefs.rateNormal)" class="px-4 py-2.5 rounded-xl bg-[#a8c7fa]/20 text-[#a8c7fa] hover:bg-[#a8c7fa]/30 text-sm font-medium flex items-center gap-2 cursor-pointer">
-                <span>🔊</span><span>Nghe đọc</span>
-              </button>
-              <button type="button" onclick="speak('${escJs(speakText)}', '${testCfg.lang}', ttsPrefs.rateSlow)" class="px-4 py-2.5 rounded-xl bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 border border-emerald-400/25 text-sm font-medium flex items-center gap-2 cursor-pointer" title="Đọc chậm giống Duolingo">
-                <span>🐢</span><span>Đọc chậm</span>
-              </button>
-            </div>
-
-            <div class="space-y-3">
-              <textarea id="inp-dictation" rows="2" placeholder="1. Chép lại chính xác câu ${testCfg.lang === 'vi-VN' ? 'tiếng Việt' : (ko ? 'tiếng Hàn' : 'tiếng Anh')} bạn vừa nghe..." class="w-full bg-black/35 border border-white/10 rounded-xl p-3 text-sm focus:outline-none focus:border-[#a8c7fa]">${escHtml(ans.dictation)}</textarea>
-              <textarea id="inp-translation" rows="2" placeholder="2. Dịch sang ${testCfg.lang === 'vi-VN' ? (ko ? 'tiếng Hàn' : 'tiếng Anh') : 'tiếng Việt'}..." class="w-full bg-black/35 border border-white/10 rounded-xl p-3 text-sm focus:outline-none focus:border-[#a8c7fa]">${escHtml(ans.translation)}</textarea>
-            </div>
-
-            ${gradingHTML}
-
-            <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <div class="flex gap-2">
-                ${testIndex > 0 ? `<button type="button" onclick="prevTestQuestion()" class="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium cursor-pointer">← Câu trước</button>` : ''}
-                ${testCfg.mode === 'single' && !ans.checked ? `<button type="button" onclick="checkCurrentTestQuestion()" class="px-5 py-2 rounded-xl bg-[#a8c7fa] text-[#062e6f] text-sm font-semibold hover:opacity-90 cursor-pointer">Kiểm tra đáp án</button>` : ''}
-                ${testCfg.mode === 'all' && !testGradedAll ? `<button type="button" onclick="submitAllTestQuestions()" class="px-5 py-2 rounded-xl bg-emerald-400 text-[#052e16] text-sm font-semibold cursor-pointer">Nộp toàn bộ bài</button>` : ''}
-              </div>
-              <div class="flex gap-2">
-                ${testIndex < testQuestions.length - 1 ? `<button type="button" onclick="nextTestQuestion()" class="px-4 py-2 rounded-xl bg-[#a8c7fa]/20 text-[#a8c7fa] hover:bg-[#a8c7fa]/30 text-sm font-semibold cursor-pointer">Câu tiếp theo →</button>` : `<button type="button" onclick="initTestSession(); render()" class="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium cursor-pointer">🔄 Làm lại bài mới</button>`}
-              </div>
-            </div>
-          </div>
-        `;
+      else if (activeTab === 'pledge') {
+        content = renderPledgeTab(deck);
       }
 
       else if (activeTab === 'exercise') {
