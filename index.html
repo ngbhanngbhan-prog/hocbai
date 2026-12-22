@@ -956,7 +956,7 @@
         <p class="text-[11px] text-[#9aa0a6] mt-1">Sau mỗi lần luyện tập hoàn thành, từ sẽ chuyển sang mốc ôn tiếp theo.</p>
       </div>
       <div id="roadmap-preview" class="space-y-2 max-h-72 overflow-y-auto pr-1"></div>
-      <button type="button" onclick="saveRoadmapSetting()" class="w-full py-2.5 rounded-xl bg-[#a8c7fa] text-[#062e6f] font-semibold text-sm hover:opacity-90 cursor-pointer">Áp dụng lộ trình này</button>
+      <button type="button" id="roadmap-apply-btn" onclick="saveRoadmapSetting()" class="w-full py-2.5 rounded-xl bg-[#a8c7fa] text-[#062e6f] font-semibold text-sm hover:opacity-90 cursor-pointer">Áp dụng lộ trình này</button>
     </div>
   </div>
 
@@ -6184,6 +6184,9 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       document.getElementById('roadmap-exercise-per-day').value = cfg.exercisePerDay;
       document.getElementById('roadmap-intervals').value = cfg.intervals.join(', ');
       previewRoadmap();
+      const btn = document.getElementById('roadmap-apply-btn');
+      delete btn.dataset.armed;
+      btn.innerText = 'Áp dụng lộ trình này';
       showModal('roadmap-modal');
     }
     function closeRoadmapModal() { hideModal('roadmap-modal'); }
@@ -6252,11 +6255,19 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
         // Không đổi gì => giữ nguyên lộ trình đã lưu
         if (!changed) { closeRoadmapModal(); return; }
         const hasProgress = state.words.some(w => w.deckId === deck.id && (w.roadmapLearnedAt || w.roadmapLearnDueAt));
-        if (hasProgress && !confirm('Đổi cài đặt sẽ đưa lộ trình của bộ từ này về lại từ đầu (từ vựng vẫn giữ nguyên). Tiếp tục?')) return;
+        // Xác nhận ngay trên nút (confirm() bị chặn trong khung xem trước và một số trình duyệt trong app)
+        const btn = document.getElementById('roadmap-apply-btn');
+        const sign = deck.id + JSON.stringify(next);
+        if (hasProgress && btn.dataset.armed !== sign) {
+          btn.dataset.armed = sign;
+          btn.innerText = '⚠️ Lộ trình sẽ học lại từ đầu. Bấm lần nữa để xác nhận';
+          return;
+        }
         deck.perDay = newPerDay;
         deck.roadmapSettings = next;
         resetRoadmapOfDeck(deck);
         saveState();
+        showToast(hasProgress ? 'Đã đổi cài đặt, lộ trình bắt đầu lại từ đầu.' : 'Đã áp dụng cài đặt lộ trình mới.', 'ok', 4000);
       }
       closeRoadmapModal();
       render();
