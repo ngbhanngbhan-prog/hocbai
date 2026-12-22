@@ -620,8 +620,17 @@
       .scroll-fab-btn { width: 38px; height: 38px; font-size: 15px; }
     }
   </style>
+<style>
+  [data-cover], [data-cover] * { color: transparent !important; text-shadow: none !important; user-select: none; }
+  [data-cover] { background: rgba(128,128,128,.35); border-radius: 4px; cursor: pointer; }
+  #cover-fab { display: none; position: fixed; left: 14px; bottom: calc(20px + env(safe-area-inset-bottom, 0px)); z-index: 90;
+    padding: 10px 16px; border-radius: 999px; border: 1px solid rgba(255,255,255,.2); background: #a8c7fa; color: #062e6f;
+    font-size: 13px; font-weight: 600; box-shadow: 0 4px 14px rgba(0,0,0,.35); cursor: pointer; }
+  body:has(.modal-backdrop.open) #cover-fab { display: none !important; }
+</style>
 </head>
 <body class="pb-16">
+<button type="button" id="cover-fab" onclick="cycleCover()">👁 Che</button>
   <div id="bg-layer"></div>
   <div id="bg-overlay"></div>
 
@@ -6534,7 +6543,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
           </div>
           <div class="p-3 rounded-xl bg-white/5 border border-white/10">
             <div class="text-xs text-[#9aa0a6] mb-1">${isKorean(lang) ? 'Cách chia / biến đổi' : 'Dạng biến đổi từ'}</div>
-            <div class="text-sm">${escHtml(w.forms || 'Chưa có')}</div>
+            <div class="text-sm">${formsHTML(w, lang)}</div>
           </div>
         </div>
         <div class="flex flex-wrap justify-between items-center gap-2 pt-3 border-t border-white/10 text-xs text-[#9aa0a6]">
@@ -6888,6 +6897,91 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
     }
 
     // ================= EXERCISE ENGINE (100% tách ngôn ngữ + theo Level/Style!) =================
+    // ===== Chia đuôi tiếng Hàn theo ngữ pháp quen thuộc, có xử lý bất quy tắc =====
+    function koSplit(c) { const n = c.charCodeAt(0) - 0xAC00; return (n >= 0 && n < 11172) ? [Math.floor(n / 588), Math.floor(n % 588 / 28), n % 28] : null; }
+    function koJoin(l, v, t) { return String.fromCharCode(0xAC00 + l * 588 + v * 28 + (t || 0)); }
+    function koConjugate(term, pos, meaning) {
+      const word = String(term || '').replace(/[\(\[（].*?[\)\]）]/g, '').trim();
+      const p = String(pos || '').toLowerCase();
+      if (!/[가-힣]다$/.test(word) || /명사|부사|danh|trạng|noun|adverb/.test(p.replace(/동사/g, ''))) return null;
+      if (!p && ['바다', '사이다', '판다', '소다'].includes(word)) return null;
+      const isAdj = /형용|tính|adj/.test(p), isVerb = !isAdj && /동사|động|verb/.test(p);
+      const stem = word.slice(0, -1), head = stem.slice(0, -1), last = stem.slice(-1);
+      const parts = koSplit(last);
+      if (!parts) return null;
+      const [l, v, t] = parts;
+      const ends = list => list.some(x => stem.endsWith(x));
+      const prev = head ? koSplit(head.slice(-1)) : null;
+      const yang = x => x === 0 || x === 2 || x === 8;
+      let inf, eu = stem, rule = '';   // inf: dạng -아/어 ; eu: gốc đứng trước đuôi bắt đầu bằng (으)
+      if (last === '하') inf = head + '해';
+      else if (stem === '푸') { inf = '퍼'; rule = 'Bất quy tắc ㅜ: 푸 → 퍼'; }
+      else if (stem === '아니') inf = '아니에';
+      else if (t === 17 && !ends(['입', '잡', '좁', '넓', '뽑', '씹', '접', '집', '업', '꼽'])) {
+        const o = stem === '돕' || stem === '곱';
+        eu = head + koJoin(l, v, 0) + '우';
+        inf = head + koJoin(l, v, 0) + (o ? '와' : '워');
+        rule = `Bất quy tắc ㅂ: ㅂ → ${o ? '오' : '우'} trước nguyên âm`;
+      } else if (t === 7 && (ends(['듣', '싣', '깨닫', '일컫', '긷', '눋', '붇']) || (ends(['걷']) && !/thu|xắn|cất|vén/.test(meaning || '')) || (ends(['묻']) && !/chôn|vùi|dính|vấy/.test(meaning || '')))) {
+        eu = head + koJoin(l, v, 8);
+        inf = eu + (yang(v) ? '아' : '어');
+        rule = 'Bất quy tắc ㄷ: ㄷ → ㄹ trước nguyên âm';
+      } else if (t === 19 && ends(['짓', '낫', '붓', '긋', '잇', '젓', '잣'])) {
+        eu = head + koJoin(l, v, 0);
+        inf = eu + (yang(v) ? '아' : '어');
+        rule = 'Bất quy tắc ㅅ: bỏ ㅅ trước nguyên âm';
+      } else if (t === 27 && !ends(['좋', '놓', '낳', '넣', '쌓', '찧', '닿', '땋', '빻'])) {
+        eu = head + koJoin(l, v, 0);
+        inf = head + koJoin(l, v === 2 || v === 6 ? 3 : 1, 0);
+        rule = 'Bất quy tắc ㅎ: bỏ ㅎ, đổi nguyên âm';
+      } else if (last === '르' && prev && !ends(['따르', '치르', '들르', '다다르'])) {
+        if (ends(['푸르', '이르러'])) { inf = stem + '러'; rule = 'Bất quy tắc 러'; }
+        else { inf = head.slice(0, -1) + koJoin(prev[0], prev[1], 8) + (yang(prev[1]) ? '라' : '러'); rule = 'Bất quy tắc 르: thêm ㄹ, 르 → 라/러'; }
+      } else if (t === 0 && v === 18) {
+        inf = head + koJoin(l, prev && yang(prev[1]) ? 0 : 4, 0);
+        rule = 'Lược bỏ ㅡ trước 아/어';
+      } else if (t === 0) {
+        if (v === 0 || v === 4 || v === 1 || v === 5 || v === 6) inf = stem;
+        else if (v === 8) inf = head + koJoin(l, 9, 0);
+        else if (v === 13) inf = head + koJoin(l, 14, 0);
+        else if (v === 20) inf = head + koJoin(l, 6, 0);
+        else if (v === 11) inf = head + koJoin(l, 10, 0);
+        else inf = stem + '어';
+      } else inf = stem + (yang(v) ? '아' : '어');
+
+      const rieul = t === 8;           // gốc kết thúc bằng ㄹ
+      if (rieul && !rule) rule = 'Bất quy tắc ㄹ: bỏ ㄹ trước ㄴ, ㅂ, ㅅ';
+      const addJong = (s, j) => { const x = koSplit(s.slice(-1)); return s.slice(0, -1) + koJoin(x[0], x[1], j); };
+      const open = s => koSplit(s.slice(-1))[2] === 0;
+      const formal = rieul ? addJong(stem, 17) + '니다' : open(stem) ? addJong(stem, 17) + '니다' : stem + '습니다';
+      const fx = koSplit(inf.slice(-1));
+      const past = inf === '아니에' ? '아니었어요' : inf.slice(0, -1) + koJoin(fx[0], fx[1], 20) + '어요';
+      // ㅎ/ㅅ bất quy tắc vẫn giữ 으 dù gốc còn lại là nguyên âm (지으면), riêng ㅎ thì không (파라면)
+      const needEu = !rieul && (t === 19 && eu !== stem ? true : open(eu) === false);
+      const rl = rieul || open(eu) && !needEu;
+      const will = rieul ? stem : needEu ? eu + '을' : addJong(eu, 8);
+      const list = [
+        ['-아/어요', inf === '아니에' ? '아니에요' : inf + '요'],
+        ['-ㅂ/습니다', formal],
+        ['-았/었어요', past],
+        ['-(으)ㄹ 거예요', will + ' 거예요'],
+        ['-아/어서', inf === '아니에' ? '아니어서' : inf + '서'],
+        ['-(으)면', (rl ? eu : eu + '으') + '면'],
+        ['-(으)니까', rieul ? addJong(stem, 0) + '니까' : (rl ? eu : eu + '으') + '니까'],
+        ['-고', stem + '고']
+      ];
+      const noun = /[있없]$/.test(stem);
+      if (isVerb || noun) list.push(['-는 (định ngữ)', (rieul ? addJong(stem, 0) : stem) + '는']);
+      else if (isAdj) list.push(['-(으)ㄴ (định ngữ)', rieul ? addJong(stem, 4) : needEu ? eu + '은' : addJong(eu, 4)]);
+      return { rule, list };
+    }
+    function formsHTML(w, deckLang) {
+      const c = isKorean(deckLang) ? koConjugate(w.term, w.pos, w.meaning) : null;
+      if (!c) return escHtml(w.forms || 'Chưa có');
+      const saved = w.forms && !/^Chưa thêm/.test(w.forms) ? `<div class="text-[11px] opacity-70 mt-1">Liên quan: ${escHtml(w.forms)}</div>` : '';
+      return `${c.rule ? `<div class="text-amber-300 font-semibold my-1">⚠️ ${escHtml(c.rule)}</div>` : ''}<div class="grid grid-cols-2 gap-x-3 gap-y-0.5 mt-1">${c.list.map(([k, v]) => `<div><span class="opacity-60 text-[11px]">${escHtml(k)}</span> <b>${escHtml(v)}</b></div>`).join('')}</div>${saved}`;
+    }
+
     function buildKoreanConjugationTriplet(term, levelIdx, style) {
       const t = String(term || '').trim();
       const formal = style === 'formal';
@@ -7719,7 +7813,7 @@ Chỉ trả về câu thoại của AI, không giải thích.`;
                   <div class="accordion-content ${openLevel2[w.id] ? 'open' : ''}">
                     <div class="accordion-inner pt-2 space-y-2 border-t border-white/5 text-xs">
                       <div><span class="text-[#9aa0a6]">Đồng nghĩa:</span> ${escHtml((Array.isArray(w.synonyms) ? w.synonyms : []).join(', ') || 'Chưa có')}</div>
-                      <div><span class="text-[#9aa0a6]">${isKorean(lang) ? 'Cách chia đuôi:' : 'Biến đổi từ:'}</span> ${escHtml(w.forms || 'Chưa có')}</div>
+                      <div><span class="text-[#9aa0a6]">${isKorean(lang) ? 'Cách chia đuôi:' : 'Biến đổi từ:'}</span> ${formsHTML(w, lang)}</div>
                       <button type="button" onclick="openFullDetail('${escJs(w.id)}')" class="inline-flex items-center gap-1 mt-1 px-3 py-1.5 rounded-lg bg-[#a8c7fa]/15 text-[#a8c7fa] hover:bg-[#a8c7fa]/25 font-medium cursor-pointer">
                         Xem toàn bộ giao diện riêng →
                       </button>
@@ -7734,10 +7828,36 @@ Chỉ trả về câu thoại của AI, không giải thích.`;
     }
 
     // ================= RENDER GOOGLE NOTE (Tab Học từ — Sửa triệt để UI!) =================
+    // ===== Che nghĩa / che từ =====
+    let coverMode = '';
+    const coverShown = new Set();
+    function coverAttr(type, key) {
+      return coverMode === type && !coverShown.has(key) ? `data-cover="${escHtml(key)}"` : '';
+    }
+    function cycleCover() {
+      coverMode = coverMode === '' ? 'meaning' : coverMode === 'meaning' ? 'term' : '';
+      coverShown.clear();
+      render();
+    }
+    function updateCoverFab() {
+      const btn = document.getElementById('cover-fab');
+      btn.style.display = document.querySelector('.gn-row') ? 'block' : 'none';
+      btn.innerText = coverMode === 'meaning' ? '🙈 Đang che nghĩa' : coverMode === 'term' ? '🙈 Đang che từ' : '👁 Che';
+    }
+    // Chạm vào ô bị che để xem riêng ô đó
+    document.addEventListener('click', e => {
+      const el = e.target.closest('[data-cover]');
+      if (!el) return;
+      e.preventDefault();
+      e.stopPropagation();
+      coverShown.add(el.dataset.cover);
+      el.removeAttribute('data-cover');
+    }, true);
+
     function renderGoogleNoteRow(w, deckLang, isToday, checked, opts = {}) {
       const lang = langBase(deckLang);
       const expanded = Boolean(noteExpanded[w.id]);
-      const showMeaning = state.notePrefs.showMeaning;
+      const showMeaning = state.notePrefs.showMeaning || coverMode === 'term';
       const dateTag = opts.tag || (isToday ? fmtDateShort(w.addedAt) : `ôn ${fmtDateShort(w.addedAt)}`);
 
       return `
@@ -7746,24 +7866,24 @@ Chỉ trả về câu thoại của AI, không giải thích.`;
             <input type="checkbox" class="gn-checkbox mt-[3px]" ${checked ? 'checked' : ''} ${opts.locked ? 'disabled' : `onchange="${opts.session ? `toggleRoadmapTick('${escJs(w.id)}')` : `toggleNoteDone('${escJs(w.id)}')`}"`} aria-label="Đánh dấu đã học ${escHtml(w.term)}" />
             <button type="button" onclick="toggleNoteExpand('${escJs(w.id)}')" class="flex-1 text-left flex items-baseline justify-between gap-3 bg-transparent border-0 p-0 cursor-pointer leading-snug min-w-0">
               <span class="text-[15.5px] break-words ${checked ? 'gn-done-text' : ''}">
-                ${w.pinned && (opts.session || !checked) ? `<span class="gn-pin-dot" title="Đang ghim"></span>` : ''}<span>${escHtml(w.term)}</span>${showMeaning && w.meaning ? `<span class="gn-muted text-[14px]"> : ${escHtml(w.meaning)}</span>` : ''}
+                ${w.pinned && (opts.session || !checked) ? `<span class="gn-pin-dot" title="Đang ghim"></span>` : ''}<span ${coverAttr('term', 't:' + w.id)}>${escHtml(w.term)}</span>${showMeaning && w.meaning ? `<span class="gn-muted text-[14px]" ${coverAttr('meaning', 'm:' + w.id)}> : ${escHtml(w.meaning)}</span>` : ''}
               </span>
               <span class="gn-muted text-[11.5px] shrink-0 select-none ${checked ? 'line-through opacity-60' : 'opacity-75'}">${escHtml(dateTag)}</span>
             </button>
           </div>
           ${expanded ? `
             <div class="pl-[29px] pt-2 pb-1 text-[13px] leading-relaxed space-y-1.5" onclick="event.stopPropagation()">
-              ${!showMeaning && w.meaning ? `<div class="font-medium">${escHtml(w.meaning)}</div>` : ''}
+              ${!showMeaning && w.meaning ? `<div class="font-medium" ${coverAttr('meaning', 'm:' + w.id)}>${escHtml(w.meaning)}</div>` : ''}
               ${(w.ipa || w.pos) ? `<div class="gn-muted text-[12px]">${[w.ipa, w.pos].filter(Boolean).map(escHtml).join(' · ')}</div>` : ''}
               ${w.example ? `
                 <div class="space-y-1">
-                  <div class="gn-muted text-[13px] leading-relaxed">${escHtml(w.example)}</div>
+                  <div class="gn-muted text-[13px] leading-relaxed" ${coverAttr('term', 'e:' + w.id)}>${escHtml(w.example)}</div>
                   <div class="flex flex-wrap items-center gap-1.5">
                     <button type="button" class="gn-mini-play" onclick="speak('${escJs(w.example)}', '${lang}', ttsPrefs.rateNormal)">🔊 nghe ví dụ</button>
                     <button type="button" class="gn-mini-play" onclick="speak('${escJs(w.example)}', '${lang}', ttsPrefs.rateSlow)">🐢 chậm</button>
                     ${trButton('note:' + w.id, w.example, w.id, '', 'gn-mini-play', '🌐 dịch')}
                   </div>
-                  ${trBlock('note:' + w.id, 'gn-muted text-[13px] leading-relaxed')}
+                  <div ${coverAttr('meaning', 'x:' + w.id)}>${trBlock('note:' + w.id, 'gn-muted text-[13px] leading-relaxed')}</div>
                 </div>
               ` : ''}
               <div class="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 text-[12px] gn-muted">
@@ -8287,6 +8407,7 @@ Chỉ trả về câu thoại của AI, không giải thích.`;
     function render() {
       syncStealthMode();
       document.getElementById('app').innerHTML = currentView === 'home' ? renderHome() : renderDeck();
+      updateCoverFab();
       requestAnimationFrame(updateScrollFab);
     }
 
