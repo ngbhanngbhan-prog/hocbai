@@ -941,11 +941,11 @@
       </div>
       <div class="grid grid-cols-2 gap-3">
         <div>
-          <label class="text-xs text-[#9aa0a6] block mb-1">Từ kiểm tra / lần (lần 2)</label>
+          <label class="text-xs text-[#9aa0a6] block mb-1">Từ kiểm tra / ngày (lần 2)</label>
           <input id="roadmap-test-per-day" type="number" min="0" max="100" value="10" class="w-full bg-black/40 border border-white/10 rounded-lg px-3 py-2 text-sm" />
         </div>
         <div>
-          <label class="text-xs text-[#9aa0a6] block mb-1">Từ làm bài tập / lần (lần 3)</label>
+          <label class="text-xs text-[#9aa0a6] block mb-1">Từ làm bài tập / ngày (lần 3)</label>
           <input id="roadmap-exercise-per-day" type="number" min="0" max="100" value="6" class="w-full bg-black/40 border border-white/10 rounded-lg px-3 py-2 text-sm" />
         </div>
       </div>
@@ -5164,48 +5164,139 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
     // - Chỉ từ đã qua Ôn tập ít nhất 1 lần mới được sang bước Nhận diện.
     // - Từ chưa thuộc / đang ghim / làm sai ở bất kỳ bước nào => quay lại bước Học từ theo chu kỳ lặp lại (intervals[0]).
     function roadmapIsRelearnPending(w) {
-      return (!w.roadmapLearnedAt && !!w.roadmapLearnDueAt) || (!!w.roadmapLearnedAt && !!w.pinned);
+      return !w.roadmapLearnedAt && !!w.roadmapLearnDueAt;
     }
     // Mỗi từ đi qua: Lần 1 HỌC TỪ → Lần 2 KIỂM TRA → Lần 3 BÀI TẬP → Lần 4+ XEM LẠI
     // roadmapStep = số lần đã qua thành công sau khi học (0 → kiểm tra, 1 → bài tập, >=2 → xem lại)
     function rmStep(w) { return Number(w.roadmapStep ?? w.roadmapReviewStage ?? 0) || 0; }
+    // Số từ đã xử lý hôm nay theo từng bước (để thẻ nhiệm vụ về 0 khi đã xong hạn mức trong ngày)
+
+    // ===== Lịch ôn cộng dồn =====
+    // Chu kỳ [1,3,7,14,30] tính theo NGÀY HỌC (ngày học = ngày 1): kiểm tra ở ngày 3, bài tập ngày 7, xem lại ngày 14, 30...
+    // Mỗi bước có hạn mức/ngày; từ đến hạn mà chưa làm kịp sẽ dồn sang ngày sau (từ đến hạn sớm nhất làm trước, từ ghim ưu tiên).
+    function rmDueDate(anchor, step, intervals) {
+      const last = intervals.length - 1;
+      const idx = step + 1;
+      let days = intervals[Math.min(idx, last)] - 1;
+      if (idx > last) days += (idx - last) * intervals[last];
+      return shiftRoadmapDate(anchor, days);
+    }
+    function rmNextDue(anchor, newStep, intervals, today) {
+      const due = rmDueDate(anchor, newStep, intervals);
+      const tomorrow = shiftRoadmapDate(today, 1);
+      return due < tomorrow ? tomorrow : due;
+    }
+    function rmRecords(deck) {
+      const intervals = getRoadmapSettings(deck).intervals;
+      return state.words.filter(w => w.deckId === deck.id && w.roadmapLearnedAt).map(w => ({
+        id: w.id, anchor: w.roadmapLearnedAt, step: rmStep(w), pinned: !!w.pinned, added: String(w.addedAt || ''),
+        due: w.roadmapNextReviewAt || rmDueDate(w.roadmapLearnedAt, rmStep(w), intervals)
+      }));
+    }
+    function rmCmp(a, b) {
+      return String(a.due).localeCompare(String(b.due)) || (Number(b.pinned) - Number(a.pinned)) || a.added.localeCompare(b.added);
+    }
+    function rmPick(records, date, cfg) {
+      const due = records.filter(r => r.due <= date).sort(rmCmp);
+      return {
+        practice: due.filter(r => r.step === 0).slice(0, cfg.testPerDay).map(r => r.id),
+        exercise: due.filter(r => r.step === 1).slice(0, cfg.exercisePerDay).map(r => r.id),
+        skim: due.filter(r => r.step >= 2).map(r => r.id)
+      };
+    }
+    // Từ đã làm xong nhiệm vụ này trong ngày chưa?
+    function rmIsDone(w, cat, date) {
+      if (!w) return false;
+      if (cat === 'new') return w.roadmapLearnedAt === date;
+      return !!(w.rmDone && w.rmDone[cat] === date);
+    }
+    function rmPlanHasProgress(deck) {
+      const p = deck.rmPlan;
+      if (!p) return false;
+      return state.words.some(w => w.deckId === deck.id && (w.roadmapLearnedAt === p.date || (w.rmDone && Object.values(w.rmDone).includes(p.date))));
+    }
+    // Kế hoạch của HÔM NAY được chốt cố định cả ngày (số từ không tự nhảy về 0 khi làm xong)
+    function ensureRoadmapPlan(deck) {
+      const today = getLocalTodayIso();
+      if (deck.rmPlan && deck.rmPlan.date === today) return deck.rmPlan;
+      const cfg = getRoadmapSettings(deck);
+      const words = state.words.filter(w => w.deckId === deck.id);
+      const byAdded = (a, b) => String(a.addedAt || '').localeCompare(String(b.addedAt || '')) || String(a.term || '').localeCompare(String(b.term || ''));
+      const relearn = words.filter(w => !w.roadmapLearnedAt && w.roadmapLearnDueAt && w.roadmapLearnDueAt <= today)
+        .sort((a, b) => String(a.roadmapLearnDueAt).localeCompare(String(b.roadmapLearnDueAt)) || byAdded(a, b)).map(w => w.id);
+      const fresh = words.filter(w => !w.roadmapLearnedAt && !w.roadmapLearnDueAt).sort(byAdded).slice(0, cfg.newPerDay).map(w => w.id);
+      const pick = rmPick(rmRecords(deck), today, cfg);
+      deck.rmPlan = { date: today, new: [...relearn, ...fresh], practice: pick.practice, exercise: pick.exercise, skim: pick.skim };
+      saveState();
+      return deck.rmPlan;
+    }
+    // Xem trước các ngày sau: mô phỏng (giả định hôm nay làm xong và các từ đều đạt)
+    function rmSimulate(deck, offset) {
+      const cfg = getRoadmapSettings(deck);
+      const today = getLocalTodayIso();
+      const plan = ensureRoadmapPlan(deck);
+      const words = state.words.filter(w => w.deckId === deck.id);
+      const byId = new Map(words.map(w => [w.id, w]));
+      const recs = new Map(rmRecords(deck).map(r => [r.id, { ...r }]));
+      const adv = (r, date) => { r.step++; r.due = rmNextDue(r.anchor, r.step, cfg.intervals, date); };
+      ['practice', 'exercise', 'skim'].forEach(cat => plan[cat].forEach(id => {
+        const r = recs.get(id);
+        if (r && !rmIsDone(byId.get(id), cat, today)) adv(r, today);
+      }));
+      plan.new.forEach(id => {
+        const w = byId.get(id);
+        if (w && !w.roadmapLearnedAt) recs.set(id, { id, anchor: today, step: 0, pinned: !!w.pinned, added: String(w.addedAt || ''), due: rmNextDue(today, 0, cfg.intervals, today) });
+      });
+      const inPlan = new Set(plan.new);
+      const byAdded = (a, b) => String(a.addedAt || '').localeCompare(String(b.addedAt || '')) || String(a.term || '').localeCompare(String(b.term || ''));
+      const pool = words.filter(w => !w.roadmapLearnedAt && !w.roadmapLearnDueAt && !inPlan.has(w.id)).sort(byAdded).map(w => w.id);
+      let out = { new: [], practice: [], exercise: [], skim: [] };
+      for (let j = 1; j <= offset; j++) {
+        const date = shiftRoadmapDate(today, j);
+        const pick = rmPick([...recs.values()], date, cfg);
+        const newIds = pool.splice(0, cfg.newPerDay);
+        out = { new: newIds, practice: pick.practice, exercise: pick.exercise, skim: pick.skim };
+        if (j < offset) {
+          [...pick.practice, ...pick.exercise, ...pick.skim].forEach(id => adv(recs.get(id), date));
+          newIds.forEach(id => { const w = byId.get(id); recs.set(id, { id, anchor: date, step: 0, pinned: !!(w && w.pinned), added: String((w && w.addedAt) || ''), due: rmNextDue(date, 0, cfg.intervals, date) }); });
+        }
+      }
+      return out;
+    }
     function getRoadmapTasks(deck, offset = 0) {
       const cfg = getRoadmapSettings(deck);
       const today = getLocalTodayIso();
       const targetDate = shiftRoadmapDate(today, offset);
       const words = state.words.filter(w => w.deckId === deck.id);
-      const byAdded = (a, b) => String(a.addedAt || '').localeCompare(String(b.addedAt || '')) || String(a.term || '').localeCompare(String(b.term || ''));
-
-      // Lần 1: học từ mới + từ học lại đến hạn
-      const pendingRelearn = words.filter(roadmapIsRelearnPending);
-      const relearnWords = pendingRelearn
-        .filter(w => (w.roadmapLearnDueAt || today) <= targetDate)
-        .sort((a, b) => String(a.roadmapLearnDueAt || today).localeCompare(String(b.roadmapLearnDueAt || today)) || byAdded(a, b));
-      const unlearned = words.filter(w => !w.roadmapLearnedAt && !w.roadmapLearnDueAt).sort(byAdded);
-      const freshWords = unlearned.slice(offset * cfg.newPerDay, (offset + 1) * cfg.newPerDay);
-      const newWords = [...relearnWords, ...freshWords];
-
-      const learned = words.filter(w => !!w.roadmapLearnedAt && !w.pinned);
-      const dueOf = w => w.roadmapNextReviewAt || shiftRoadmapDate(w.roadmapLearnedAt, cfg.intervals[0]);
-      const dueSorted = learned.filter(w => dueOf(w) <= targetDate).sort((a, b) => String(dueOf(a)).localeCompare(String(dueOf(b))));
-      // Lần 2: kiểm tra (đúng số từ trong cài đặt, không phụ thuộc số từ đã học)
-      const practiceWords = dueSorted.filter(w => rmStep(w) === 0).slice(0, cfg.testPerDay);
-      // Lần 3: bài tập (đúng số từ trong cài đặt)
-      const exerciseWords = dueSorted.filter(w => rmStep(w) === 1).slice(0, cfg.exercisePerDay);
-      // Lần 4+: xem lại, xả hết không giới hạn
-      const skimWords = dueSorted.filter(w => rmStep(w) >= 2);
-      return { targetDate, words, learned, unlearned, newWords, freshWords, relearnWords, pendingRelearn, practiceWords, exerciseWords, skimWords, cfg };
+      const byId = new Map(words.map(w => [w.id, w]));
+      const toWords = ids => ids.map(id => byId.get(id)).filter(Boolean);
+      const src = offset === 0 ? ensureRoadmapPlan(deck) : rmSimulate(deck, offset);
+      const lists = { new: toWords(src.new), practice: toWords(src.practice), exercise: toWords(src.exercise), skim: toWords(src.skim) };
+      const status = {};
+      Object.keys(lists).forEach(c => {
+        const done = offset === 0 ? lists[c].filter(w => rmIsDone(w, c, today)).length : 0;
+        status[c] = { total: lists[c].length, done, allDone: offset === 0 && lists[c].length > 0 && done === lists[c].length };
+      });
+      return {
+        targetDate, words, cfg, status, readOnly: offset > 0,
+        learned: words.filter(w => !!w.roadmapLearnedAt),
+        unlearned: words.filter(w => !w.roadmapLearnedAt && !w.roadmapLearnDueAt),
+        pendingRelearn: words.filter(roadmapIsRelearnPending),
+        newWords: lists.new, practiceWords: lists.practice, exerciseWords: lists.exercise, skimWords: lists.skim
+      };
     }
-    function roadmapTaskCard(title, subtitle, words, category, deckId, targetDate, tint, resume = '') {
+    function roadmapTaskCard(title, subtitle, words, category, deckId, targetDate, tint, resume = '', st = null, preview = false) {
       const palette = {
         new: ['border-[#a8c7fa]/30 bg-[#a8c7fa]/[0.07]', 'text-[#a8c7fa]'],
         practice: ['border-amber-400/25 bg-amber-500/[0.06]', 'text-amber-300'],
         exercise: ['border-fuchsia-400/25 bg-fuchsia-500/[0.06]', 'text-fuchsia-300'],
         skim: ['border-emerald-400/25 bg-emerald-500/[0.06]', 'text-emerald-300']
       };
-      const [colors, numberColor] = palette[tint] || palette.skim;
+      const done = !!(st && st.allDone && words.length);
+      const [colors, numberColor] = done ? ['border-white/10 bg-black/40 opacity-60', 'text-[#9aa0a6]'] : (palette[tint] || palette.skim);
       const action = { new: 'Học kỹ', practice: 'Làm bài kiểm tra', exercise: 'Làm bài tập', skim: 'Xem lại' }[category] || 'Bắt đầu';
-      return `<button type="button" ${words.length ? `onclick="openRoadmapSession('${escJs(deckId)}','${category}','${targetDate}')"` : 'disabled'} class="text-left w-full rounded-2xl border ${colors} p-4 sm:p-5 min-w-0 hover:border-white/25 transition disabled:opacity-50"><div class="text-4xl sm:text-5xl font-bold tabular-nums ${numberColor}">${words.length}</div><div class="text-base font-semibold text-[#e3e3e3] mt-1">${title}</div><div class="text-[11px] text-[#9aa0a6] mt-1 leading-relaxed">${subtitle}</div><div class="mt-3 text-sm font-semibold ${numberColor}">${words.length ? (resume ? `Tiếp tục · ${resume}` : action) : 'Không có nhiệm vụ'} →</div></button>`;
+      const label = !words.length ? 'Không có nhiệm vụ' : preview ? 'Xem trước' : done ? '✓ Đã hoàn thành · xem lại từ' : (resume ? `Tiếp tục · ${resume}` : action);
+      return `<button type="button" ${words.length ? `onclick="openRoadmapSession('${escJs(deckId)}','${category}','${targetDate}')"` : 'disabled'} class="text-left w-full rounded-2xl border ${colors} p-4 sm:p-5 min-w-0 hover:border-white/25 transition disabled:opacity-50"><div class="text-4xl sm:text-5xl font-bold tabular-nums ${numberColor}">${words.length}</div><div class="text-base font-semibold text-[#e3e3e3] mt-1">${title}</div><div class="text-[11px] text-[#9aa0a6] mt-1 leading-relaxed">${subtitle}</div><div class="mt-3 text-sm font-semibold ${numberColor}">${label} →</div></button>`;
     }
     let rmAutoRestored = {};
     function renderRoadmapDashboard(deck) {
@@ -5233,6 +5324,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
         const n = Object.values(sv.ticks || {}).filter(Boolean).length;
         return n ? `${n}/${(sv.ids || []).length} từ đã tick` : '';
       };
+      const preview = roadmapSelectedOffset > 0;
       const dayButtons = Array.from({ length: 7 }, (_, i) => {
         const date = shiftRoadmapDate(today, i);
         const selected = i === roadmapSelectedOffset;
@@ -5243,12 +5335,12 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
           <div class="flex flex-wrap items-start justify-between gap-3"><div><div class="font-semibold text-xl text-[#e3e3e3]">Lộ trình học</div><p class="text-xs text-[#9aa0a6] mt-1">Bảng nhiệm vụ độc lập. Tab Học từ và Kiểm tra vẫn hiển thị toàn bộ ${total} từ của bộ.</p></div><button type="button" onclick="openRoadmapModal()" class="px-3 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-[#e3e3e3] cursor-pointer">Cài đặt lộ trình</button></div>
           <div class="grid grid-cols-3 gap-2"><div class="rounded-xl bg-black/20 p-3"><div class="text-[10px] text-[#9aa0a6]">Tổng số từ</div><div class="text-xl font-bold">${total}</div></div><div class="rounded-xl bg-black/20 p-3"><div class="text-[10px] text-[#9aa0a6]">Đã học</div><div class="text-xl font-bold text-emerald-300">${data.learned.length}</div></div><div class="rounded-xl bg-black/20 p-3"><div class="text-[10px] text-[#9aa0a6]">Tiến độ</div><div class="text-xl font-bold text-[#a8c7fa]">${progress}%</div></div></div>
           <div class="h-2 rounded-full bg-white/10 overflow-hidden"><div class="h-full rounded-full bg-[#a8c7fa]" style="width:${progress}%"></div></div>
-          <div class="flex flex-wrap gap-3 text-[11px] text-[#aeb4bd]"><span>${cfg.newPerDay} từ mới/ngày</span><span>Kiểm tra: ${cfg.testPerDay} từ/lần</span><span>Bài tập: ${cfg.exercisePerDay} từ/lần</span><span>Xem lại: không giới hạn</span><span>Chu kỳ ôn: ${cfg.intervals.join(' → ')} ngày</span>${data.pendingRelearn.length ? `<span class="text-amber-300">Đang chờ học lại: ${data.pendingRelearn.length} từ</span>` : ''}</div>
+          <div class="flex flex-wrap gap-3 text-[11px] text-[#aeb4bd]"><span>${cfg.newPerDay} từ mới/ngày</span><span>Kiểm tra: ${cfg.testPerDay} từ/ngày</span><span>Bài tập: ${cfg.exercisePerDay} từ/ngày</span><span>Xem lại: không giới hạn</span><span>Chu kỳ ôn: ${cfg.intervals.join(' → ')} ngày</span>${data.pendingRelearn.length ? `<span class="text-amber-300">Đang chờ học lại: ${data.pendingRelearn.length} từ</span>` : ''}</div>
         </div>
-        <div><div class="text-sm font-semibold mb-2">Chọn ngày học (có thể học trước)</div><div class="flex gap-2 overflow-x-auto pb-1">${dayButtons}</div></div>
-        <div class="flex flex-wrap items-center justify-between gap-2"><div><div class="font-semibold text-[#e3e3e3]">Nhiệm vụ ngày ${fmtDateVN(data.targetDate)}</div><div class="text-[11px] text-[#9aa0a6]">${roadmapSelectedOffset === 0 ? 'Nhiệm vụ hôm nay' : `Bạn đang xem trước ${roadmapSelectedOffset} ngày`}. Nhiệm vụ chưa xong sẽ tiếp tục được tính vào ngày sau.</div></div></div>
-        <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">${roadmapTaskCard('Lần 1 · Học từ', `${data.freshWords.length} từ mới${data.relearnWords.length ? ` + ${data.relearnWords.length} từ học lại` : ''} · giao diện tab Học từ`, data.newWords, 'new', deck.id, data.targetDate, 'new', rmResume('new'))}${roadmapTaskCard('Lần 2 · Kiểm tra', `tối đa ${cfg.testPerDay} từ/lần · chấm % viết &amp; dịch`, data.practiceWords, 'practice', deck.id, data.targetDate, 'practice', rmResume('practice'))}${roadmapTaskCard('Lần 3 · Bài tập', `tối đa ${cfg.exercisePerDay} từ/lần · giao diện tab Bài tập`, data.exerciseWords, 'exercise', deck.id, data.targetDate, 'exercise', rmResume('exercise'))}${roadmapTaskCard('Lần 4+ · Xem lại', `tất cả từ đến hạn (${data.skimWords.length}) · xem qua giao diện Học từ`, data.skimWords, 'skim', deck.id, data.targetDate, 'skim', rmResume('skim'))}</div>
-        <div class="rounded-xl bg-white/[0.035] border border-white/10 p-3 text-[11px] text-[#9aa0a6] leading-relaxed"><b class="text-[#d3d5d8]">Quy trình:</b> Lần 1 học từ → Lần 2 kiểm tra → Lần 3 bài tập → từ lần 4 chỉ cần xem lại. Điểm 🟢 trên 80%: sang bước sau · 🟡 trên 50%: làm lại bước này sau ${cfg.intervals[0]} ngày · 🔴 từ 50% trở xuống hoặc từ đang ghim: quay lại Học từ sau ${cfg.intervals[0]} ngày. Tab Học từ / Kiểm tra / Bài tập vẫn hiển thị toàn bộ từ của bộ.</div>
+        <div><div class="text-sm font-semibold mb-2">Chọn ngày (ngày sau chỉ để xem trước)</div><div class="flex gap-2 overflow-x-auto pb-1">${dayButtons}</div></div>
+        <div class="flex flex-wrap items-center justify-between gap-2"><div><div class="font-semibold text-[#e3e3e3]">Nhiệm vụ ngày ${fmtDateVN(data.targetDate)}</div><div class="text-[11px] text-[#9aa0a6]">${roadmapSelectedOffset === 0 ? 'Số từ của hôm nay được chốt cả ngày: làm xong thì ô nhiệm vụ tối màu, số không về 0.' : `Xem trước ${roadmapSelectedOffset} ngày (chỉ đọc, chưa làm được). Số từ có thể thay đổi theo kết quả các ngày trước.`}</div></div></div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">${roadmapTaskCard('Lần 1 · Học từ', `${data.status.new.done}/${data.status.new.total} từ đã học · ${cfg.newPerDay} từ mới/ngày (từ làm sai được thêm vào)`, data.newWords, 'new', deck.id, data.targetDate, 'new', rmResume('new'), data.status.new, preview)}${roadmapTaskCard('Lần 2 · Kiểm tra', `${data.status.practice.done}/${data.status.practice.total} từ đã kiểm tra · tối đa ${cfg.testPerDay} từ/ngày, từ ghim ưu tiên`, data.practiceWords, 'practice', deck.id, data.targetDate, 'practice', rmResume('practice'), data.status.practice, preview)}${roadmapTaskCard('Lần 3 · Bài tập', `${data.status.exercise.done}/${data.status.exercise.total} từ đã làm · tối đa ${cfg.exercisePerDay} từ/ngày`, data.exerciseWords, 'exercise', deck.id, data.targetDate, 'exercise', rmResume('exercise'), data.status.exercise, preview)}${roadmapTaskCard('Lần 4+ · Xem lại', `${data.status.skim.done}/${data.status.skim.total} từ đã xem · tất cả từ đến hạn, không giới hạn`, data.skimWords, 'skim', deck.id, data.targetDate, 'skim', rmResume('skim'), data.status.skim, preview)}</div>
+        <div class="rounded-xl bg-white/[0.035] border border-white/10 p-3 text-[11px] text-[#9aa0a6] leading-relaxed"><b class="text-[#d3d5d8]">Cách chạy:</b> chu kỳ ${cfg.intervals.join(' · ')} tính từ ngày học (ngày học là ngày 1): kiểm tra ở ngày ${cfg.intervals[1] ?? '?'}, bài tập ngày ${cfg.intervals[2] ?? '?'}, từ đó chỉ xem lại. Mỗi bước có hạn mức/ngày, từ đến hạn mà chưa làm kịp sẽ dồn sang ngày sau (đến hạn sớm nhất làm trước, từ ghim ưu tiên). Từ đạt từ 50% trở lên sang bước kế tiếp, dưới 50% quay lại Học từ ngay hôm đó.</div>
       </div>`;
     }
     // ================= LƯU TIẾN ĐỘ HỌC / KIỂM TRA / NÓI (thoát ra vào lại vẫn làm tiếp) =================
@@ -5280,7 +5372,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
     }
     function persistRoadmapSession() {
       const sess = roadmapSession;
-      if (!sess) return;
+      if (!sess || sess.readOnly) return;
       if (sess.category === 'exercise' && sess.ex && exSource === 'roadmap') { sess.ex.inputs = { ...exInputs }; sess.ex.graded = exGraded; }
       saveDeckProgress(sess.deckId, d => {
         d.rmActive = sess.category;
@@ -5328,10 +5420,10 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
     function roadmapIsRelearn(w) { return Boolean(w.roadmapLearnDueAt || w.roadmapLearnedAt); }
 
     function makeRoadmapSession(deckId, category, targetDate, ids, saved) {
-      const sess = { deckId, category, targetDate, ids, ticks: (saved && saved.ticks) || {}, testSnap: (saved && validTestSnap(saved.test)) ? saved.test : null, ex: null };
+      const sess = { deckId, category, targetDate, ids, ticks: (saved && saved.ticks) || {}, locked: {}, readOnly: false, testSnap: (saved && validTestSnap(saved.test)) ? saved.test : null, ex: null };
       if (category === 'exercise') {
         const e = (saved && saved.ex) || {};
-        sess.ex = { chunk: Number(e.chunk) || 0, scores: e.scores || {}, done: e.done || {}, inputs: e.inputs || null, graded: !!e.graded };
+        sess.ex = { chunk: Number(e.chunk) || 0, scores: e.scores || {}, done: e.done || {}, over: e.over || {}, inputs: e.inputs || null, graded: !!e.graded };
       }
       return sess;
     }
@@ -5343,18 +5435,36 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
     function openRoadmapSession(deckId, category, targetDate) {
       const deck = state.decks.find(d => d.id === deckId);
       if (!deck) return;
+      const today = getLocalTodayIso();
       const data = getRoadmapTasks(deck, roadmapSelectedOffset);
       const key = { new: 'newWords', practice: 'practiceWords', exercise: 'exerciseWords', skim: 'skimWords' }[category];
-      const words = data[key] || [];
-      if (!words.length) return;
+      const list = data[key] || [];
+      if (!list.length) return;
+      const preview = roadmapSelectedOffset > 0;
+      const allDone = !preview && data.status[category].allDone;
       stopTestTimer();
       noteFullscreen = false;
       noteSettingsOpen = false;
+      noteLimit = 80;
+      if (preview || allDone) {
+        // Xem trước / đã hoàn thành: chỉ đọc (không tick, không làm bài), vẫn ghim và tra từ bình thường
+        roadmapSession = makeRoadmapSession(deckId, category, targetDate, list.map(w => w.id), null);
+        roadmapSession.readOnly = true;
+        roadmapSession.preview = preview;
+        render();
+        return;
+      }
+      const pending = category === 'new' ? list : list.filter(w => !rmIsDone(w, category, today));
       const saved = readDeckProgress(deckId)?.rm?.[category];
       const usable = saved && saved.targetDate === targetDate && Array.isArray(saved.ids) && saved.ids.some(id => state.words.some(w => w.id === id));
-      const ids = usable ? saved.ids.filter(id => state.words.some(w => w.id === id)) : words.map(w => w.id);
-      noteLimit = 80;
+      const ids = usable ? saved.ids.filter(id => state.words.some(w => w.id === id)) : pending.map(w => w.id);
       roadmapSession = makeRoadmapSession(deckId, category, targetDate, ids, usable ? saved : null);
+      if (category === 'new') {
+        // Từ đã học xong hôm nay: hiện đã tick và khóa; từ cần học thêm (kể cả từ vừa bị đưa về học lại) vẫn tick được
+        list.forEach(w => { if (rmIsDone(w, 'new', today)) roadmapSession.locked[w.id] = true; });
+        const idSet = new Set(roadmapSession.ids);
+        list.forEach(w => { if (!idSet.has(w.id)) roadmapSession.ids.push(w.id); });
+      }
       startRoadmapEngine();
       persistRoadmapSession();
       render();
@@ -5437,7 +5547,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
         rmExHeader = `<button type="button" onclick="closeRoadmapSession()" class="text-sm text-[#a8c7fa] cursor-pointer mb-3">← Quay lại lộ trình</button>
           <div class="rounded-xl bg-white/[0.035] border border-white/10 p-3 mb-3 text-xs text-[#d3d5d8]"><b>Bài tập · bộ ${ci + 1}/${chunks.length}</b> — từ trong bộ này: ${cw.map(w => `<b class="text-fuchsia-300">${escHtml(w.term)}</b>`).join(', ')}</div>`;
         const badges = cw.map(w => { const p = roadmapSession.ex.scores[w.id]; return `<span class="inline-flex items-center gap-1.5 text-xs"><b>${escHtml(w.term)}</b> ${p === undefined ? '' : scoreBadge('', p).replace(': ', '')}</span>`; }).join(' ');
-        rmExNext = `<div class="w-full space-y-2.5"><div class="flex flex-wrap gap-2">${badges}</div><button type="button" onclick="${lastChunk ? 'finishRoadmapExercise()' : 'rmExerciseNext()'}" class="w-full rounded-xl bg-[#a8c7fa] text-[#062e6f] py-3 font-semibold cursor-pointer">${lastChunk ? `Hoàn thành bài tập ${roadmapSession.ids.length} từ` : 'Bộ tiếp theo →'}</button><div class="text-[11px] text-[#9aa0a6] text-center">🟢 trên 80% → sang bước sau · 🟡 trên 50% → làm lại bước này · 🔴 từ 50% trở xuống → học lại</div></div>`;
+        rmExNext = `<div class="w-full space-y-2.5"><div class="flex flex-wrap gap-2">${badges}</div><button type="button" onclick="rmExerciseOverride()" class="w-full px-3 py-2 rounded-xl border text-xs font-medium cursor-pointer ${(roadmapSession.ex.over || {})[ci] ? 'bg-white/5 border-white/15 text-[#9aa0a6]' : 'bg-emerald-500/15 border-emerald-400/30 text-emerald-200 hover:bg-emerald-500/25'}">${(roadmapSession.ex.over || {})[ci] ? '✅ Đã đánh dấu đúng cả bộ' : '✅ Tôi đã làm đúng cả bộ này'}</button><button type="button" onclick="${lastChunk ? 'finishRoadmapExercise()' : 'rmExerciseNext()'}" class="w-full rounded-xl bg-[#a8c7fa] text-[#062e6f] py-3 font-semibold cursor-pointer">${lastChunk ? `Hoàn thành bài tập ${roadmapSession.ids.length} từ` : 'Bộ tiếp theo →'}</button><div class="text-[11px] text-[#9aa0a6] text-center">Từ 50% trở lên: sang bước kế tiếp · dưới 50%: quay lại Học từ (thêm vào nhiệm vụ Học từ hôm nay)</div></div>`;
       }
         const [f1, f2, f3] = exCurrent.forms;
         const clozeFull = fillFullSentence(exCurrent.cloze, [f1]);
@@ -5545,13 +5655,9 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
         let sum = '';
         if (rmAllChecked) {
           const res = getRoadmapTestResults();
-          let g = 0, y = 0, r = 0;
-          testQuestions.forEach(q => {
-            const w = state.words.find(x => x.id === q.wordId) || {};
-            const o = rmOutcome(res[q.wordId], w.pinned);
-            if (o === 'pass') g++; else if (o === 'repeat') y++; else r++;
-          });
-          sum = `🟢 ${g} từ trên 80% → sang bước Bài tập<br>🟡 ${y} từ trên 50% → kiểm tra lại (${dueTxt})<br>🔴 ${r} từ từ 50% trở xuống hoặc đang ghim → quay lại Học từ (${dueTxt})`;
+          let ok = 0, bad = 0;
+          testQuestions.forEach(q => { if (rmOutcome(res[q.wordId]) === 'pass') ok++; else bad++; });
+          sum = `✓ ${ok} từ từ 50% trở lên → sang bước kế tiếp theo chu kỳ${bad ? `<br>↺ ${bad} từ dưới 50% → quay lại bước Học từ (thêm vào nhiệm vụ Học từ hôm nay)` : ''}`;
         } else {
           sum = `Còn ${left} câu chưa kiểm tra đáp án.`;
         }
@@ -5593,7 +5699,8 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
                 ${trButton('test:' + testIndex + ':' + (q.wordId || q.fromWord || ''), q.target, q.wordId || q.fromWord || '', (q.wordId || q.fromWord) ? '' : q.vi, 'px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-200 border border-amber-400/30 hover:bg-amber-500/25 cursor-pointer', '🌐 Dịch câu')}
                 ${trBlock('test:' + testIndex + ':' + (q.wordId || q.fromWord || ''), 'text-amber-100/90 leading-relaxed')}
               </div>
-              <div class="text-[11px] text-[#9aa0a6]">🟢 trên 80% · 🟡 trên 50% · 🔴 từ 50% trở xuống${noAudio ? ' · Phần Viết được bỏ qua vì bạn chọn không nghe' : ''}</div>
+              <div class="text-[11px] text-[#9aa0a6]">🟢 trên 80% · 🟡 từ 50% (đạt) · 🔴 dưới 50% · Sai khoảng cách hoặc chính tả: tối đa 75%${noAudio ? ' · Phần Viết được bỏ qua vì bạn chọn không nghe' : ''}</div>
+              <button type="button" onclick="toggleTestOverride()" class="w-full px-3 py-2 rounded-xl border text-xs font-medium cursor-pointer ${sc.override ? 'bg-white/5 border-white/15 text-[#d3d5d8]' : 'bg-emerald-500/15 border-emerald-400/30 text-emerald-200 hover:bg-emerald-500/25'}">${sc.override ? '↩ Bỏ đánh dấu “đã đúng”' : '✅ Tôi đã trả lời đúng (tính 100%)'}</button>
             </div>
           `;
         }
@@ -5696,6 +5803,16 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       Object.keys(per).forEach(id => { sess.ex.scores[id] = Math.round(per[id].right / per[id].total * 100); });
       sess.ex.done[sess.ex.chunk] = true;
     }
+    function rmExerciseOverride() {
+      const sess = roadmapSession;
+      if (!sess || !sess.ex || !exGraded) return;
+      const chunk = rmExerciseChunks()[sess.ex.chunk] || [];
+      sess.ex.over = sess.ex.over || {};
+      sess.ex.over[sess.ex.chunk] = true;
+      chunk.forEach(w => { sess.ex.scores[w.id] = 100; });
+      persistRoadmapSession();
+      render();
+    }
     function rmExerciseNext() {
       const sess = roadmapSession;
       if (!sess || !sess.ex || !exGraded) return;
@@ -5713,7 +5830,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       if (!deck) return;
       if (!exGraded) { showToast('Hãy bấm “Kiểm tra đáp án” trước khi hoàn thành.', 'info'); return; }
       const out = {};
-      sess.ids.forEach(id => { const w = state.words.find(x => x.id === id) || {}; out[id] = rmOutcome(sess.ex.scores[id] ?? 100, w.pinned); });
+      sess.ids.forEach(id => { const w = state.words.find(x => x.id === id) || {}; out[id] = rmOutcome(sess.ex.scores[id] ?? 100); });
       concludeRoadmapSession(deck, 'exercise', sess.ids, out);
     }
     function renderRoadmapExerciseSession(deck) {
@@ -5729,7 +5846,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
 
     // ---------- Học từ mới / Nhận diện: giao diện Google Note giống tab Học từ ----------
     function toggleRoadmapTick(id) {
-      if (!roadmapSession) return;
+      if (!roadmapSession || roadmapSession.readOnly || (roadmapSession.locked || {})[id]) return;
       roadmapSession.ticks[id] = !roadmapSession.ticks[id];
       persistRoadmapSession();
       render();
@@ -5744,34 +5861,52 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
     function renderRoadmapNoteSession(deck, isFs) {
       const sess = roadmapSession;
       const words = roadmapWordsOf(sess);
-      const isSkim = sess.category === 'skim';
+      const cat = sess.category;
+      const isSkim = cat !== 'new';
+      const ro = !!sess.readOnly;
+      const lockedMap = sess.locked || {};
+      const catLabel = { new: 'Học từ', practice: 'Kiểm tra', exercise: 'Bài tập', skim: 'Xem lại' }[cat];
       const intervals = getRoadmapSettings(deck).intervals;
       const today = getLocalTodayIso();
       const dueTxt = fmtDateShort(shiftRoadmapDate(today, intervals[0]));
-      const items = words.map(w => ({ word: w, checked: Boolean(sess.ticks[w.id]) }));
+      const items = words.map(w => ({ word: w, checked: ro || Boolean(sess.ticks[w.id] || lockedMap[w.id]), locked: ro || Boolean(lockedMap[w.id]) }));
       const unchecked = items.filter(it => !it.checked);
       const checked = items.filter(it => it.checked);
       const relearnWords = isSkim ? [] : words.filter(roadmapIsRelearn);
       const freshWords = isSkim ? [] : words.filter(w => !roadmapIsRelearn(w));
       const pills = [];
       if (isSkim) {
-        pills.push(`<span class="gn-date-pill gn-date-pill-review ${items.length && !unchecked.length ? 'done' : ''}">Xem lại (${words.length})</span>`);
+        pills.push(`<span class="gn-date-pill gn-date-pill-review ${items.length && !unchecked.length ? 'done' : ''}">${catLabel} (${words.length})</span>`);
       } else {
         if (freshWords.length) pills.push(`<span class="gn-date-pill gn-date-pill-new ${freshWords.every(w => sess.ticks[w.id]) ? 'done' : ''}">${fmtDateShort(sess.targetDate)} mới (${freshWords.length})</span>`);
         if (relearnWords.length) pills.push(`<span class="gn-date-pill gn-date-pill-review ${relearnWords.every(w => sess.ticks[w.id]) ? 'done' : ''}">Học lại (${relearnWords.length})</span>`);
       }
       const tagOf = w => isSkim ? `ôn ${fmtDateShort(w.addedAt)}` : (roadmapIsRelearn(w) ? 'học lại' : fmtDateShort(w.addedAt));
-      const rowOf = it => renderGoogleNoteRow(it.word, deck.lang, !isSkim && !roadmapIsRelearn(it.word), it.checked, { session: true, tag: tagOf(it.word) });
+      const rowOf = it => renderGoogleNoteRow(it.word, deck.lang, !isSkim && !roadmapIsRelearn(it.word), it.checked, { session: true, tag: tagOf(it.word), locked: it.locked });
 
-      const passN = isSkim ? items.filter(it => !it.word.pinned).length : items.filter(it => it.checked && !it.word.pinned).length;
-      const backN = items.length - passN;
-      const finishLabel = isSkim ? `Hoàn thành xem lại ${items.length} từ` : `Hoàn thành học ${items.length} từ`;
-      const passTxt = isSkim ? 'ghi nhận đã xem lại, sang mốc ôn kế tiếp' : 'sang bước Kiểm tra theo chu kỳ lặp lại';
+      const pending = items.filter(it => !it.locked);
+      const tickedN = pending.filter(it => it.checked).length;
+      const pinnedN = pending.filter(it => it.word.pinned).length;
+      const finishLabel = isSkim ? `Hoàn thành xem lại ${pending.length} từ` : `Hoàn thành học ${tickedN}/${pending.length} từ`;
+      const finishNote = isSkim
+        ? `✓ ${pending.length - pinnedN} từ → ghi nhận đã xem lại, sang mốc ôn kế tiếp${pinnedN ? `<br>↺ ${pinnedN} từ đang ghim (chưa nhớ) → quay lại Học từ` : ''}<br>Chỉ cần xem qua, không bắt buộc tick.`
+        : `✓ ${tickedN} từ đã tick → học xong, sẽ kiểm tra theo chu kỳ (${intervals.join(' → ')})${pending.length - tickedN ? `<br>… ${pending.length - tickedN} từ chưa tick vẫn nằm trong nhiệm vụ hôm nay` : ''}`;
       const finishBar = `
         <div class="${isFs ? 'px-4 sm:px-5 pt-3' : ''} space-y-2">
           <button type="button" onclick="finishRoadmapNoteSession()" class="w-full rounded-xl bg-[#a8c7fa] text-[#062e6f] py-3 font-semibold cursor-pointer">${finishLabel}</button>
-          <div class="text-[11.5px] text-[#9aa0a6] leading-relaxed text-center">${isSkim ? `✓ ${passN} từ → ${passTxt}${backN ? `<br>↺ ${backN} từ đang ghim (chưa nhớ) → quay lại bước Học từ (${dueTxt})` : ''}<br>Chỉ cần xem qua, không bắt buộc tick. Từ nào chưa nhớ thì ghim lại.` : `✓ ${passN} từ đã tick &amp; không ghim → ${passTxt}${backN ? `<br>↺ ${backN} từ chưa tick hoặc đang ghim → quay lại bước Học từ (${dueTxt})` : ''}`}</div>
+          <div class="text-[11.5px] text-[#9aa0a6] leading-relaxed text-center">${finishNote}</div>
         </div>`;
+      const lockedCount = items.filter(it => it.locked).length;
+      const roBanner = `
+        <div class="${isFs ? 'px-4 sm:px-5 pt-3' : ''}">
+          <div class="rounded-xl border ${sess.preview ? 'border-amber-400/25 bg-amber-500/[0.07] text-amber-200' : 'border-emerald-400/25 bg-emerald-500/[0.07] text-emerald-200'} p-3 text-[12px] leading-relaxed">
+            ${sess.preview
+              ? `👀 Xem trước ngày ${fmtDateShort(sess.targetDate)} — chưa thể ${isSkim ? 'ghi nhận' : 'học/làm bài'} trước để tránh nặng đầu. Bạn vẫn ghim và tra cứu từ bình thường.`
+              : `✅ Bạn đã hoàn thành nhiệm vụ này hôm nay. Không tick được nữa, nhưng vẫn ghim và tra cứu từ bình thường.`}
+          </div>
+        </div>`;
+      const bottomBar = ro ? roBanner : finishBar;
+      const lockedNote = (!ro && lockedCount) ? `<div class="px-4 sm:px-5 pb-1 text-[11.5px] text-emerald-300/90">✓ ${lockedCount} từ đã học xong hôm nay (khóa tick). ${pending.length} từ cần học thêm.</div>` : '';
 
       const themeClass = state.notePrefs.theme === 'dark' ? 'gn-dark' : 'gn-light';
       const fsClass = isFs ? 'gn-fullscreen' : '';
@@ -5795,6 +5930,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
             </div>
           </div>
 
+          ${lockedNote}
           <div class="py-1.5">
             ${unchecked.length
               ? unchecked.slice(0, noteLimit).map(rowOf).join('') + (unchecked.length > noteLimit ? noteMoreButton(unchecked.length - noteLimit, 'noteLimit') : '')
@@ -5843,7 +5979,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
               ` : ''}
             </div>
           </div>
-          ${isFs ? finishBar : ''}
+          ${isFs ? bottomBar : ''}
         </div>`;
 
       if (isFs) return sheet;
@@ -5851,11 +5987,12 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
         <div class="max-w-xl mx-auto space-y-3">
           <button type="button" onclick="closeRoadmapSession()" class="text-sm text-[#a8c7fa] cursor-pointer">← Quay lại lộ trình</button>
           ${sheet}
-          ${finishBar}
+          ${bottomBar}
         </div>`;
     }
     function renderRoadmapSession(deck) {
       const c = roadmapSession.category;
+      if (roadmapSession.readOnly) return renderRoadmapNoteSession(deck, noteFullscreen);
       if (c === 'practice') return renderRoadmapTestSession(deck);
       if (c === 'exercise') return renderRoadmapExerciseSession(deck);
       return renderRoadmapNoteSession(deck, noteFullscreen);
@@ -5864,16 +6001,14 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
     // ---------- Chốt kết quả: từ đạt → bước kế tiếp · từ chưa thuộc/ghim/sai → quay lại Học từ ----------
     function finishRoadmapNoteSession() {
       const sess = roadmapSession;
-      if (!sess) return;
+      if (!sess || sess.readOnly) return;
       const deck = state.decks.find(d => d.id === sess.deckId);
       if (!deck) return;
+      const locked = sess.locked || {};
+      const ids = sess.ids.filter(id => !locked[id]);
       const out = {};
-      sess.ids.forEach(id => {
-        const w = state.words.find(x => x.id === id) || {};
-        // Học từ: phải tick. Xem lại: chỉ cần không ghim.
-        out[id] = (sess.category === 'skim' ? !w.pinned : (sess.ticks[id] && !w.pinned)) ? 'pass' : 'back';
-      });
-      concludeRoadmapSession(deck, sess.category, sess.ids, out);
+      ids.forEach(id => { out[id] = (sess.category === 'skim' || sess.ticks[id]) ? 'pass' : 'pending'; });
+      concludeRoadmapSession(deck, sess.category, ids, out);
     }
     function finishRoadmapTest() {
       const sess = roadmapSession;
@@ -5887,65 +6022,64 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       }
       const res = getRoadmapTestResults();
       const out = {};
-      sess.ids.forEach(id => { const w = state.words.find(x => x.id === id) || {}; out[id] = rmOutcome(res[id], w.pinned); });
+      sess.ids.forEach(id => { const w = state.words.find(x => x.id === id) || {}; out[id] = rmOutcome(res[id]); });
       concludeRoadmapSession(deck, 'practice', sess.ids, out);
     }
-    // outcomes[id] = 'pass' (sang bước sau) | 'repeat' (làm lại bước này) | 'back' (quay lại Học từ)
+    // outcomes[id] = 'pass' | 'back' (Học từ: chưa tick thì không đổi gì, từ vẫn nằm trong nhiệm vụ hôm nay)
     function concludeRoadmapSession(deck, category, ids, outcomes) {
       const today = getLocalTodayIso();
       const intervals = getRoadmapSettings(deck).intervals;
+      const plan = ensureRoadmapPlan(deck);
       const now = Date.now();
-      const cnt = { pass: 0, repeat: 0, back: 0 };
+      const cnt = { pass: 0, back: 0, pending: 0 };
       ids.forEach(id => {
         const w = state.words.find(x => x.id === id);
         if (!w) return;
-        let o = outcomes[id] || 'back';
-        if (w.pinned) o = 'back';
+        let o = outcomes[id];
+        if (category === 'new' && o !== 'pass') { cnt.pending++; return; }
+        if (category === 'skim') o = w.pinned ? 'back' : 'pass';
+        if (o !== 'pass') o = 'back';
         cnt[o]++;
+        if (category !== 'new') w.rmDone = Object.assign({}, w.rmDone, { [category]: today });
         if (o === 'pass') {
           if (category === 'new') {
             w.roadmapLearnedAt = today;
             w.roadmapStep = 0;
             w.roadmapReviewStage = 0;
-            w.roadmapNextReviewAt = shiftRoadmapDate(today, intervals[0]);
+            w.roadmapNextReviewAt = rmNextDue(today, 0, intervals, today);
             delete w.roadmapLearnDueAt;
             delete w.roadmapLastPracticeAt;
             delete w.roadmapLastSkimAt;
           } else {
             const step = rmStep(w) + 1;
-            const st = Math.min(step, intervals.length - 1);
             w.roadmapStep = step;
-            w.roadmapReviewStage = st;
-            w.roadmapNextReviewAt = shiftRoadmapDate(today, intervals[st]);
+            w.roadmapReviewStage = Math.min(step, intervals.length - 1);
+            w.roadmapNextReviewAt = rmNextDue(w.roadmapLearnedAt || today, step, intervals, today);
             if (category === 'skim') w.roadmapLastSkimAt = today; else w.roadmapLastPracticeAt = today;
           }
-        } else if (o === 'repeat') {
-          w.roadmapNextReviewAt = shiftRoadmapDate(today, intervals[0]);
-          w.roadmapLastPracticeAt = today;
         } else {
+          // quay lại bước Học từ: thêm ngay vào nhiệm vụ Học từ hôm nay, chu kỳ bắt đầu lại từ ngày học mới
           delete w.roadmapLearnedAt;
           delete w.roadmapNextReviewAt;
           delete w.roadmapLastPracticeAt;
           delete w.roadmapLastSkimAt;
           delete w.roadmapStep;
           w.roadmapReviewStage = 0;
-          w.roadmapLearnDueAt = shiftRoadmapDate(today, intervals[0]);
+          w.roadmapLearnDueAt = today;
           w.roadmapLapses = (Number(w.roadmapLapses) || 0) + 1;
+          if (!plan.new.includes(id)) plan.new.push(id);
         }
         w.updatedAt = now;
       });
       saveState();
       clearRoadmapProgress(deck.id, category);
       leaveRoadmapSession();
-      const due = fmtDateShort(shiftRoadmapDate(today, intervals[0]));
-      const total = cnt.pass + cnt.repeat + cnt.back;
+      const total = cnt.pass + cnt.back + cnt.pending;
       let msg;
-      if (category === 'new') msg = `Học từ: ${cnt.pass}/${total} từ đã thuộc → sang bước Kiểm tra`;
-      else if (category === 'skim') msg = `Xem lại: ${cnt.pass}/${total} từ đã ghi nhận`;
-      else msg = `${category === 'practice' ? 'Kiểm tra' : 'Bài tập'}: 🟢 ${cnt.pass} sang bước sau · 🟡 ${cnt.repeat} làm lại · 🔴 ${cnt.back} học lại`;
-      if (category === 'new' && cnt.back) msg += ` · ${cnt.back} từ học lại (${due})`;
-      else if (category !== 'new' && (cnt.repeat || cnt.back)) msg += ` (${due})`;
-      showToast(msg, cnt.back || cnt.repeat ? 'info' : 'ok', 7000);
+      if (category === 'new') msg = `Học từ: ${cnt.pass}/${total} từ đã học xong → sẽ kiểm tra theo chu kỳ${cnt.pending ? ` · ${cnt.pending} từ chưa tick vẫn nằm trong nhiệm vụ hôm nay` : ''}`;
+      else if (category === 'skim') msg = `Xem lại: ${cnt.pass}/${total} từ đã ghi nhận${cnt.back ? ` · ${cnt.back} từ đang ghim quay lại Học từ` : ''}`;
+      else msg = `${category === 'practice' ? 'Kiểm tra' : 'Bài tập'}: ${cnt.pass}/${total} từ đạt (từ 50%)${cnt.back ? ` · ${cnt.back} từ dưới 50% đã thêm vào nhiệm vụ Học từ hôm nay` : ''}`;
+      showToast(msg, cnt.back || cnt.pending ? 'info' : 'ok', 7000);
       if (deck.pledge && deck.pledge.on && !deck.pledge.unlockedAt && isPledgeUnlocked(deck)) {
         showToast('🎉 Hoàn thành bộ từ! Mật khẩu Cam kết học tập đã được mở khóa.', 'ok', 8000);
       }
@@ -6100,6 +6234,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
         const rawIntervals = document.getElementById('roadmap-intervals').value.split(',').map(v => parseInt(v.trim(), 10)).filter(v => Number.isFinite(v) && v > 0).sort((a, b) => a - b).slice(0, 12);
         deck.perDay = newPerDay;
         deck.roadmapSettings = { newPerDay, testPerDay, exercisePerDay, intervals: rawIntervals.length ? rawIntervals : [1, 3, 7, 14, 30] };
+        if (deck.rmPlan && !rmPlanHasProgress(deck)) deck.rmPlan = null;
         saveState();
       }
       closeRoadmapModal();
@@ -6379,29 +6514,57 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
     }
 
     // ================= CHẤM ĐIỂM % (viết / dịch / tổng) =================
-    function scoreKey(p) { return p > 80 ? 'g' : p > 50 ? 'y' : 'r'; }
+    function scoreKey(p) { return p > 80 ? 'g' : p >= 50 ? 'y' : 'r'; }
     function scoreBadge(label, p) {
       if (p === null || p === undefined) return `<span class="px-2.5 py-1 rounded-lg border border-white/15 bg-white/5 text-xs text-[#9aa0a6]">${label}: bỏ qua</span>`;
       const cls = { g: 'text-emerald-300 bg-emerald-500/15 border-emerald-400/40', y: 'text-amber-300 bg-amber-500/15 border-amber-400/40', r: 'text-red-300 bg-red-500/15 border-red-400/40' }[scoreKey(p)];
       return `<span class="px-2.5 py-1 rounded-lg border text-xs font-semibold tabular-nums ${cls}">${label}: ${p}/100%</span>`;
     }
     function scoreBorder(p) { return { g: 'border-emerald-500/40', y: 'border-amber-400/40', r: 'border-red-500/35' }[scoreKey(p)]; }
+    // Chấm dịch THOÁNG nhưng không quá dễ: bỏ từ nối, các nghĩa cách nhau bằng , ; / là từ đồng nghĩa (khớp 1 nghĩa là đủ).
+    // Viết đúng dấu = điểm đầy đủ; thiếu dấu hoặc gõ sai chính tả (vẫn nhận ra từ) = tối đa 75%.
+    const VI_STOP = new Set(['la', 'cua', 'va', 'o', 'voi', 'cho', 'nhung', 'cac', 'mot', 'co', 'duoc', 'thi', 'ma', 'da', 'se', 'dang', 'rat', 'nay', 'do', 'khi', 'de', 'cung', 'nhu', 'tai', 'trong']);
+    function viFold(t) {
+      return String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd').replace(/Đ/g, 'd').toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+    function viKeep(t) {
+      return String(t || '').normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+    }
+    function levDist(a, b) {
+      const dp = Array.from({ length: a.length + 1 }, (_, i) => [i, ...new Array(b.length).fill(0)]);
+      for (let j = 1; j <= b.length; j++) dp[0][j] = j;
+      for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      return dp[a.length][b.length];
+    }
     function translationPct(userText, keywords, reference) {
-      const lower = String(userText || '').normalize('NFC').toLowerCase().trim();
-      if (!lower) return 0;
-      let kwPct = null, refPct = null;
-      if (keywords && keywords.length) {
-        const m = keywords.filter(k => lower.includes(String(k).normalize('NFC').toLowerCase())).length;
-        kwPct = Math.round(m / keywords.length * 100);
-      }
-      if (reference) {
-        const toks = t => String(t).normalize('NFC').toLowerCase().replace(/[.,!?;:"'()…·。、~]/g, ' ').split(/\s+/).filter(Boolean);
-        const rt = [...new Set(toks(reference))];
-        const ut = new Set(toks(lower));
-        if (rt.length) refPct = Math.round(rt.filter(t => ut.has(t)).length / rt.length * 100);
-      }
-      if (kwPct === null && refPct === null) return 100;
-      return Math.max(kwPct ?? 0, refPct ?? 0);
+      if (!viFold(userText)) return 0;
+      const raw = fold => {
+        const norm = fold ? viFold : viKeep;
+        const uTok = norm(userText).split(' ').filter(Boolean);
+        const hasTok = t => uTok.some(x => x === t || (fold && t.length >= 4 && x.length >= 4 && levDist(x, t) <= 1));
+        let kw = null, ref = null;
+        if (keywords && keywords.length) {
+          let best = 0;
+          keywords.forEach(k => {
+            const kt = norm(k).split(' ').filter(Boolean);
+            if (kt.length) best = Math.max(best, kt.filter(hasTok).length / kt.length);
+          });
+          kw = Math.round(best * 100);
+        }
+        if (reference) {
+          const rt = [...new Set(norm(reference).split(' ').filter(t => t && !VI_STOP.has(viFold(t))))];
+          if (rt.length) ref = Math.round(rt.filter(hasTok).length / rt.length * 100);
+        }
+        return { kw, ref };
+      };
+      const ex = raw(false), lo = raw(true);
+      if (ex.kw === null && ex.ref === null) return 100;
+      const exBest = Math.max(ex.kw ?? 0, ex.ref ?? 0), loBest = Math.max(lo.kw ?? 0, lo.ref ?? 0);
+      let pct = Math.max(exBest > 0 ? Math.min(100, Math.round(exBest * 1.2)) : 0, Math.min(loBest, 75));
+      // Từ khóa chính chỉ khớp khi bỏ qua dấu / lỗi gõ → tối đa 75%
+      if (ex.kw !== null && lo.kw > ex.kw) pct = Math.min(pct, 75);
+      if (viFold(userText).split(' ').filter(Boolean).length >= 3) pct = Math.max(pct, 35); // viết đủ câu nhưng dùng từ đồng nghĩa: điểm cố gắng
+      return pct;
     }
     // Bản dịch tiếng Việt thật của câu (nếu có): ví dụ đã dịch / cache / đáp án câu mẫu
     function testKnownVi(q) {
@@ -6416,19 +6579,36 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
     }
     function scoreTestAnswer(q, ans) {
       const viMode = testCfg.lang === 'vi-VN';
+      let r;
       if (ans.noAudio) {
         if (ans.side === 'vi') {
-          const r = gradeDictationHTML(ans.translation || '', q.target);
-          return { write: null, trans: r.pct, total: r.pct, html: r.html };
+          const g = gradeDictationHTML(ans.translation || '', q.target);
+          r = { write: null, trans: g.pct, total: g.pct, html: g.html };
+        } else {
+          const t = translationPct(ans.translation, q.keywordsVi, testKnownVi(q));
+          r = { write: null, trans: t, total: t, html: '' };
         }
-        const t = translationPct(ans.translation, q.keywordsVi, testKnownVi(q));
-        return { write: null, trans: t, total: t, html: '' };
+      } else {
+        const d = gradeDictationHTML(ans.dictation || '', viMode ? q.vi : q.target);
+        let t;
+        if (viMode) {
+          const g = gradeDictationHTML(ans.translation || '', q.target);
+          const hit = (q.keywordsTarget || []).some(k => k && dictNorm(ans.translation).includes(dictNorm(k)));
+          t = Math.max(g.pct, hit ? 60 : 0);
+        } else {
+          t = translationPct(ans.translation, q.keywordsVi, testKnownVi(q));
+        }
+        r = { write: d.pct, trans: t, total: Math.round((d.pct + t) / 2), html: d.html };
       }
-      const exp = viMode ? q.vi : q.target;
-      const kw = viMode ? q.keywordsTarget : q.keywordsVi;
-      const d = gradeDictationHTML(ans.dictation || '', exp);
-      const t = translationPct(ans.translation, kw, viMode ? q.target : testKnownVi(q));
-      return { write: d.pct, trans: t, total: Math.round((d.pct + t) / 2), html: d.html };
+      if (ans.override) return { ...r, write: r.write === null ? null : 100, trans: 100, total: 100, override: true };
+      return r;
+    }
+    function toggleTestOverride() {
+      const ans = testAnswers[testIndex];
+      if (!ans || !ans.checked) return;
+      ans.override = !ans.override;
+      persistTestProgress();
+      render();
     }
     function setTestNoAudio(on) {
       saveCurrentTestInputs();
@@ -6441,10 +6621,10 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       persistTestProgress();
       render();
     }
-    function rmOutcome(score, pinned) {
-      if (pinned) return 'back';
-      if (score === null || score === undefined) return 'repeat';
-      return score > 80 ? 'pass' : score > 50 ? 'repeat' : 'back';
+    // Từ 50% trở lên = đạt (sang bước kế tiếp theo chu kỳ), dưới 50% = quay lại bước Học từ
+    function rmOutcome(score) {
+      if (score === null || score === undefined) return 'pass';
+      return score >= 50 ? 'pass' : 'back';
     }
 
     function saveCurrentTestInputs() {
@@ -6462,20 +6642,53 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
         .trim();
     }
 
+    // Chấm nguyên câu theo ký tự (bỏ qua khoảng trắng, dấu câu, hoa/thường) → sai 1 dấu cách không bị tính sai
+    const DICT_IGNORE = /[\s.,!?;:"'()\[\]{}…·。、，！？~`“”‘’\-–—]/;
+    function dictChars(text) {
+      const out = [];
+      Array.from(String(text || '').normalize('NFC')).forEach((c, i) => { const n = c.toLowerCase(); if (!DICT_IGNORE.test(n)) out.push({ ch: n, i }); });
+      return out;
+    }
+    function dictNorm(text) { return dictChars(text).map(x => x.ch).join(''); }
+    // Chấm nguyên câu theo ký tự. Đúng hoàn toàn (kể cả khoảng cách) = 100%.
+    // Đúng chữ nhưng sai khoảng cách, hoặc có lỗi chính tả = tối đa 75%.
+    const DICT_PUNCT = /[.,!?;:"'()\[\]{}…·。、，！？~`“”‘’\-–—]/g;
+    function dictSpaced(text) {
+      return String(text || '').normalize('NFC').toLowerCase().replace(DICT_PUNCT, '').replace(/\s+/g, ' ').trim();
+    }
     function gradeDictationHTML(userText, expectedText) {
-      const expWords = expectedText.trim().split(/\s+/).filter(Boolean);
-      const usrWords = userText.trim() ? userText.trim().split(/\s+/).filter(Boolean) : [];
-      let correctCount = 0;
-      const html = expWords.map((ew, idx) => {
-        const uw = usrWords[idx] || '';
-        if (normalizeWord(uw) === normalizeWord(ew)) {
-          correctCount++;
-          return `<span class="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-medium">${escHtml(ew)}</span>`;
-        } else {
-          return `<span class="inline-flex items-center gap-1">${uw ? `<span class="px-1.5 py-0.5 rounded bg-red-500/20 text-red-300 line-through">${escHtml(uw)}</span>` : ''}<span class="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">${escHtml(ew)}</span></span>`;
-        }
-      }).join(' ');
-      const pct = expWords.length ? Math.round((correctCount / expWords.length) * 100) : 0;
+      const E = dictChars(expectedText), U = dictChars(userText);
+      const n = E.length, m = U.length;
+      const dp = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+      for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) dp[i][j] = E[i - 1].ch === U[j - 1].ch ? dp[i - 1][j - 1] + 1 : Math.max(dp[i - 1][j], dp[i][j - 1]);
+      const okE = new Set(), okU = new Set();
+      for (let i = n, j = m; i > 0 && j > 0;) {
+        if (E[i - 1].ch === U[j - 1].ch) { okE.add(E[i - 1].i); okU.add(U[j - 1].i); i--; j--; }
+        else if (dp[i - 1][j] >= dp[i][j - 1]) i--; else j--;
+      }
+      const lcs = dp[n][m];
+      const contentPct = n ? Math.round(lcs / Math.max(n, m, 1) * 100) : 0;
+      const sameChars = n > 0 && lcs === n && n === m;
+      const spacingWrong = sameChars && dictSpaced(userText) !== dictSpaced(expectedText);
+      let pct = contentPct;
+      let note = '';
+      if (sameChars && !spacingWrong) pct = 100;
+      else if (spacingWrong) { pct = 75; note = '⚠ Đúng chữ nhưng sai khoảng cách → tối đa 75%'; }
+      else if (n && contentPct > 0) { pct = Math.min(contentPct, 75); if (contentPct > 75) note = '⚠ Có lỗi chính tả → tối đa 75%'; }
+      const paint = (text, okSet, bad, good) => {
+        let html = '', cur = null, buf = '';
+        const flush = () => { if (buf) html += cur === null ? escHtml(buf) : `<span class="${cur ? good : bad}">${escHtml(buf)}</span>`; buf = ''; };
+        Array.from(String(text || '').normalize('NFC')).forEach((c, i) => {
+          const st = DICT_IGNORE.test(c.toLowerCase()) ? null : okSet.has(i);
+          if (st !== cur) { flush(); cur = st; }
+          buf += c;
+        });
+        flush();
+        return html;
+      };
+      const expHtml = paint(expectedText, okE, 'rounded bg-red-500/20 text-red-300 font-medium', 'text-emerald-300 font-medium');
+      const usrHtml = String(userText || '').trim() ? paint(userText, okU, 'rounded bg-red-500/20 text-red-300 line-through', 'text-[#d3d5d8]') : '<span class="text-[#9aa0a6]">(để trống)</span>';
+      const html = `<div class="w-full space-y-1.5"><div class="text-[11px] text-[#9aa0a6]">Đáp án (xanh = đúng, đỏ = thiếu/sai):</div><div class="text-base leading-relaxed">${expHtml}</div>${pct < 100 ? `<div class="text-[11px] text-[#9aa0a6]">Bạn viết:</div><div class="text-sm leading-relaxed">${usrHtml}</div>` : ''}${note ? `<div class="text-[11.5px] text-amber-300">${note}</div>` : ''}</div>`;
       return { html, pct };
     }
 
@@ -7360,7 +7573,7 @@ Chỉ trả về câu thoại của AI, không giải thích.`;
       return `
         <div class="gn-row px-4 sm:px-5 py-2.5">
           <div class="flex items-start gap-3">
-            <input type="checkbox" class="gn-checkbox mt-[3px]" ${checked ? 'checked' : ''} onchange="${opts.session ? `toggleRoadmapTick('${escJs(w.id)}')` : `toggleNoteDone('${escJs(w.id)}')`}" aria-label="Đánh dấu đã học ${escHtml(w.term)}" />
+            <input type="checkbox" class="gn-checkbox mt-[3px]" ${checked ? 'checked' : ''} ${opts.locked ? 'disabled' : `onchange="${opts.session ? `toggleRoadmapTick('${escJs(w.id)}')` : `toggleNoteDone('${escJs(w.id)}')`}"`} aria-label="Đánh dấu đã học ${escHtml(w.term)}" />
             <button type="button" onclick="toggleNoteExpand('${escJs(w.id)}')" class="flex-1 text-left flex items-baseline justify-between gap-3 bg-transparent border-0 p-0 cursor-pointer leading-snug min-w-0">
               <span class="text-[15.5px] break-words ${checked ? 'gn-done-text' : ''}">
                 ${w.pinned && (opts.session || !checked) ? `<span class="gn-pin-dot" title="Đang ghim"></span>` : ''}<span>${escHtml(w.term)}</span>${showMeaning && w.meaning ? `<span class="gn-muted text-[14px]"> : ${escHtml(w.meaning)}</span>` : ''}
@@ -7629,7 +7842,7 @@ Chỉ trả về câu thoại của AI, không giải thích.`;
       if (activeTab === 'learn' && noteFullscreen) {
         return renderGoogleNoteView(deck, allWords);
       }
-      if (activeTab === 'roadmap' && noteFullscreen && roadmapSession && roadmapSession.deckId === deck.id && !['practice', 'exercise'].includes(roadmapSession.category)) {
+      if (activeTab === 'roadmap' && noteFullscreen && roadmapSession && roadmapSession.deckId === deck.id && (roadmapSession.readOnly || !['practice', 'exercise'].includes(roadmapSession.category))) {
         return renderRoadmapNoteSession(deck, true);
       }
 
