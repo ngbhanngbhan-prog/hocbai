@@ -1972,6 +1972,47 @@ let exSource = 'bank'; // 'bank' = tab Bài tập · 'roadmap' = Lần 3 của L
       sess.ids.forEach(id => { const k = rmTickKey(sess, id); if (k in state.todoDone) sess.ticks[id] = !!state.todoDone[k]; });
     }
 
+    // Tiến độ đang làm dở: bên làm được nhiều câu hơn thắng; đã xoá/hoàn thành sau đó thì xoá
+    function progScore(e) {
+      if (!e) return -1;
+      const answers = (e.answers || (e.test && e.test.answers) || []).reduce((n, a) => n + (a && a.checked ? 1000 : 0) + (a && (a.dictation || a.translation) ? 1 : 0), 0);
+      const ex = e.ex ? (Number(e.ex.chunk) || 0) * 10000 + Object.keys(e.ex.scores || {}).length * 1000 + (e.ex.graded ? 500 : 0) + Object.values(e.ex.inputs || {}).filter(Boolean).length : 0;
+      return answers + ex;
+    }
+    function mergeProgress(local, remote, today) {
+      const changed = [];
+      Object.entries(remote || {}).forEach(([deckId, r]) => {
+        if (!r || r.day !== today) return;
+        let l = local[deckId];
+        if (!l || l.day !== today) l = local[deckId] = { day: today, bank: null, rm: {}, rmActive: null };
+        l.rm = l.rm || {}; l.gone = l.gone || {};
+        ['bank', 'new', 'practice', 'exercise', 'skim'].forEach(k => {
+          const get = x => k === 'bank' ? x.bank : (x.rm || {})[k];
+          const put = v => { if (k === 'bank') l.bank = v; else if (v) l.rm[k] = v; else delete l.rm[k]; };
+          const gone = Math.max(l.gone[k] || 0, (r.gone || {})[k] || 0);
+          if (gone) l.gone[k] = gone;
+          const alive = v => v && (v.t || 1) > gone ? v : null;
+          const mine = alive(get(l)), theirs = alive(get(r));
+          const better = theirs && (!mine || progScore(theirs) > progScore(mine) || (progScore(theirs) === progScore(mine) && (theirs.t || 0) > (mine.t || 0)));
+          if (better && JSON.stringify(mine) !== JSON.stringify(theirs)) { put(theirs); changed.push(deckId + ':' + k); }
+          else if (!mine && get(l)) { put(null); changed.push(deckId + ':' + k); }
+          else if (better) put(theirs);
+        });
+      });
+      return changed;
+    }
+    function refreshAfterProgress(changed) {
+      const sess = roadmapSession;
+      if (sess && !sess.readOnly && changed.includes(sess.deckId + ':' + sess.category)) {
+        const { deckId, category, targetDate } = sess;
+        leaveRoadmapSession();
+        openRoadmapSession(deckId, category, targetDate);
+      } else if (testSource === 'bank' && changed.includes(activeDeckId + ':bank')) {
+        stopTestTimer();
+        testQuestions = [];
+      }
+    }
+
     function syncTrack() {
       const sy = state.sync = state.sync || { h: {}, del: {}, init: false };
       if (!sy.h) sy.h = {};
@@ -2159,7 +2200,13 @@ let exSource = 'bank'; // 'bank' = tab Bài tập · 'roadmap' = Lần 3 của L
           if (f) remote = safeParseJsonOrNull(f.truncated ? await (await fetch(f.raw_url)).text() : f.content);
         }
         syncTrack();
-        const changed = remote ? syncMerge(remote) : 0;
+        let changed = remote ? syncMerge(remote) : 0;
+        const prog = loadProgressAll();
+        const progChanged = mergeProgress(prog, remote && remote.progress, getLocalTodayIso());
+        if (remote) safeStorageSet(PROGRESS_KEY, JSON.stringify(prog), 'tiến độ học');
+        changed += progChanged.length;
+        const sig = x => JSON.stringify([x.decks, x.words, x.todoDone, x.tk, x.del, x.progress]);
+        const differs = !remote || sig(remote) !== sig({ decks: state.decks, words: state.words, todoDone: state.todoDone, tk: state.sync.tk, del: state.sync.del, progress: prog });
         // --- API key AI (mã hóa) ---
         syncAiMsg = '';
         let aiField = remote && remote.ai ? remote.ai : undefined;
@@ -2181,8 +2228,8 @@ let exSource = 'bank'; // 'bank' = tab Bài tập · 'roadmap' = Lần 3 của L
             }
           }
         }
-        if (syncPending || changed || !remote || aiPush) {
-          const files = { [SYNC_FILE]: { content: JSON.stringify({ v: 1, at: Date.now(), decks: state.decks, words: state.words, todoDone: state.todoDone, tk: state.sync.tk, del: state.sync.del, ai: aiField }) } };
+        if (syncPending || differs || aiPush) {
+          const files = { [SYNC_FILE]: { content: JSON.stringify({ v: 1, at: Date.now(), decks: state.decks, words: state.words, todoDone: state.todoDone, tk: state.sync.tk, del: state.sync.del, progress: loadProgressAll(), ai: aiField }) } };
           if (syncCfg.gistId) await syncApi('/gists/' + syncCfg.gistId, { method: 'PATCH', body: JSON.stringify({ files }) });
           else syncCfg.gistId = (await syncApi('/gists', { method: 'POST', body: JSON.stringify({ description: 'Vocab Studio sync', public: false, files }) })).id;
         }
@@ -2192,7 +2239,7 @@ let exSource = 'bank'; // 'bank' = tab Bài tập · 'roadmap' = Lần 3 của L
         safeStorageSet('vocab_studio_v5', JSON.stringify(state), 'dữ liệu từ vựng');
         syncAiStatus(syncAiMsg || (syncCfg.ai === false ? 'Đang tắt đồng bộ API key.' : (aiPush ? 'Đã đồng bộ API key (mã hóa).' : (aiGot ? 'Đã nhận API key từ thiết bị khác.' : ''))));
         if (aiGot) showToast('<span>Đã nhận <b>API key AI</b> từ thiết bị khác.</span>', 'ok', 3200);
-        if (changed) { rmApplyTicks(roadmapSession); render(); showToast('<span>Đã cập nhật <b>' + changed + '</b> thay đổi từ thiết bị khác.</span>', 'ok', 3200); }
+        if (changed) { refreshAfterProgress(progChanged); rmApplyTicks(roadmapSession); render(); showToast('<span>Đã cập nhật <b>' + changed + '</b> thay đổi từ thiết bị khác.</span>', 'ok', 3200); }
         else if (manual) showToast('<span>Đã đồng bộ xong.</span>', 'ok', 2400);
         syncRefreshUI();
       } catch (e) {
@@ -2219,9 +2266,9 @@ let exSource = 'bank'; // 'bank' = tab Bài tập · 'roadmap' = Lần 3 của L
       syncSaveCfg();
       syncRefreshUI();
     }
-    document.addEventListener('visibilitychange', () => { if (!document.hidden && syncCfg.token && Date.now() - syncCfg.last > 20000) syncSchedule(800); });
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && syncCfg.token && Date.now() - syncCfg.last > 3000) syncSchedule(300); });
     window.addEventListener('online', () => { if (syncCfg.token) syncSchedule(1500); });
-    setInterval(() => { if (!document.hidden && syncCfg.token) syncNow(false); }, 180000);
+    setInterval(() => { if (!document.hidden && syncCfg.token) syncNow(false); }, 30000);
     setTimeout(() => { if (syncCfg.token) syncNow(false); }, 2500);
 
     let saveStateTimer = null;
@@ -5407,9 +5454,19 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       Object.keys(all).forEach(k => { if (!all[k] || all[k].day !== today) delete all[k]; });
       const d = all[deckId] || { day: today, bank: null, rm: {}, rmActive: null };
       if (!d.rm) d.rm = {};
+      const list = x => [['bank', x.bank], ...['new', 'practice', 'exercise', 'skim'].map(c => [c, x.rm[c]])];
+      const before = new Map(list(d).map(([k, v]) => [k, v ? JSON.stringify({ ...v, t: 0 }) : '']));
       mutate(d);
+      let dirty = false;
+      list(d).forEach(([k, v]) => {
+        const now = v ? JSON.stringify({ ...v, t: 0 }) : '';
+        if (now === before.get(k)) { if (v && !v.t) v.t = Date.now(); return; }
+        dirty = true;
+        if (v) v.t = Date.now(); else { d.gone = d.gone || {}; d.gone[k] = Date.now(); }
+      });
       all[deckId] = d;
       safeStorageSet(PROGRESS_KEY, JSON.stringify(all), 'tiến độ học');
+      if (dirty && syncCfg.token) { if (syncBusy) syncAgain = true; else syncSchedule(5000); }
     }
     function testSnapshot() {
       return { questions: testQuestions, index: testIndex, answers: testAnswers, gradedAll: testGradedAll, lang: testCfg.lang };
