@@ -978,7 +978,7 @@
       </div>
       <div class="space-y-3 text-sm">
         <div>
-          <label class="text-xs text-[#9aa0a6] block mb-1">Ngôn ngữ đọc câu hỏi</label>
+          <label class="text-xs text-[#9aa0a6] block mb-1">Chiều hỏi</label>
           <select id="cfg-test-lang" class="w-full bg-black/40 border border-white/10 rounded-xl px-3 py-2 text-sm">
             <option value="en-US">Tiếng Anh (nghe Anh → chép Anh & dịch Việt)</option>
             <option value="vi-VN">Tiếng Việt (nghe Việt → chép Việt & dịch Anh)</option>
@@ -1730,7 +1730,31 @@ gemini: AIza..." class="w-full bg-black/40 border border-white/10 rounded-lg px-
       || safeParseJsonOrNull(savedOld)
       || JSON.parse(JSON.stringify(defaultData));
 
+    // Từ đồng nghĩa bị nhập nhầm vào ô "cách chia" (tiếng Hàn) -> chuyển về mục Đồng nghĩa
+    function moveKoSynonyms(w) {
+      if (!w.forms || /^Chưa thêm/.test(w.forms)) return false;
+      const term = String(w.term || '').replace(/[\(\[（].*?[\)\]）]/g, '').trim();
+      if (!/^[가-힣]/.test(term)) return false;
+      const verb = /다$/.test(term) && !/명사|danh|noun/i.test(w.pos || '');
+      const cv = c => Math.floor((c.charCodeAt(0) - 0xAC00) / 28);
+      const cho = c => Math.floor((c.charCodeAt(0) - 0xAC00) / 588);
+      const keep = [], move = [];
+      String(w.forms).split(/\s*[;,\/·•|]\s*/).filter(Boolean).forEach(x => {
+        const h = x.trim();
+        const isForm = !/^[가-힣]/.test(h) || (verb
+          ? (term.length > 2 ? cv(h[0]) === cv(term[0]) : cho(h[0]) === cho(term[0]))
+          : h.startsWith(term));
+        (isForm ? keep : move).push(h);
+      });
+      if (!move.length) return false;
+      const syn = Array.isArray(w.synonyms) ? w.synonyms : String(w.synonyms || '').split(',').map(x => x.trim()).filter(Boolean);
+      w.synonyms = [...new Set([...syn, ...move])];
+      w.forms = keep.join(', ');
+      return true;
+    }
+
     function migrateState() {
+      (state.words || []).forEach(w => { if (moveKoSynonyms(w)) w.updatedAt = Date.now(); });
       if (!Array.isArray(state.decks)) state.decks = [];
       if (!Array.isArray(state.words)) state.words = [];
       if (!state.todoDone) state.todoDone = {};
@@ -1864,7 +1888,8 @@ gemini: AIza..." class="w-full bg-black/40 border border-white/10 rounded-lg px-
     let noteSettingsOpen = false;
 
     // Test tab state
-    let testCfg = { lang: 'en-US', useTimer: true, secondsPerQ: 60, mode: 'single' };
+    let testCfg = { lang: 'en-US', dir: 'target', useTimer: true, secondsPerQ: 60, mode: 'single' };
+    try { testCfg.dir = localStorage.getItem('vocab_test_dir') || 'target'; } catch (e) {}
     let testQuestions = [];
     let testIndex = 0;
     let testAnswers = [];
@@ -3379,11 +3404,73 @@ let exSource = 'bank'; // 'bank' = tab Bài tập · 'roadmap' = Lần 3 của L
       showModal('dup-modal');
     }
 
+    // ===== Tự bổ sung field còn thiếu cho mọi từ vừa thêm (dù nhập bằng cách nào) =====
+    const FILL_KEYS = ['meaning', 'ipa', 'pos', 'group', 'example', 'exampleVi', 'synonyms', 'forms'];
+    function wordMissing(w, deck) {
+      return FILL_KEYS.filter(k => {
+        const v = w[k];
+        if (k === 'synonyms') return !(Array.isArray(v) && v.length);
+        const t = String(v || '').trim();
+        if (!t || /^Chưa (thêm|có)/.test(t)) return true;
+        if (k === 'group') return t === 'Chung';
+        if (k === 'example') return t === buildAutoExample(w.term, deck);
+        if (k === 'exampleVi') return String(w.example || '') === buildAutoExample(w.term, deck);
+        return false;
+      });
+    }
+    let fillChain = Promise.resolve();
+    function queueFillWords(ids) { fillChain = fillChain.then(() => fillWords(ids)).catch(() => {}); }
+    async function fillWords(ids) {
+      if (!getProviderKey(geminiCfg.provider)) {
+        showToast('<span>Chưa gắn API key nên chưa tự điền được các ô còn thiếu.</span>', 'warn', 3200);
+        return;
+      }
+      const pending = () => ids.map(id => state.words.find(w => w.id === id)).filter(Boolean)
+        .map(w => ({ w, deck: state.decks.find(d => d.id === w.deckId) })).filter(x => x.deck && wordMissing(x.w, x.deck).length);
+      let lastError = '';
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const todo = pending();
+        for (let i = 0; i < todo.length; i += 8) {
+          const batch = todo.slice(i, i + 8);
+          const input = batch.map(({ w, deck }) => ({ id: w.id, term: w.term, meaning: w.meaning || '', language: isKorean(deck.lang) ? 'Korean' : 'English', level: deck.level || '' }));
+          const prompt = `Điền ĐẦY ĐỦ mọi trường cho từng từ, không trường nào được để trống. Trả về DUY NHẤT JSON {"words":[{"id":"giữ nguyên","meaning":"nghĩa tiếng Việt","ipa":"IPA hoặc romanization","pos":"loại từ (tiếng Hàn dùng 명사/동사/형용사/부사...)","group":"chủ đề ngắn","example":"1 câu ví dụ bằng ngôn ngữ của từ","exampleVi":"dịch câu ví dụ sang tiếng Việt","synonyms":["ít nhất 1 từ đồng nghĩa hoặc gần nghĩa"],"forms":"các dạng biến đổi/chia đuôi của chính từ đó, KHÔNG ghi từ đồng nghĩa"}]}\n${JSON.stringify(input)}`;
+          try {
+            const out = pickAiVocabularyArray(parseJsonLoose(await callGeminiWithRetry([{ text: prompt }], 6144, 1)));
+            out.forEach(r => {
+              const hit = batch.find(x => x.w.id === r?.id);
+              const w = hit && state.words.find(x => x.id === hit.w.id);
+              if (!w) return;
+              const missing = wordMissing(w, hit.deck);        // chỉ điền ô trống, không đè nội dung bạn đã nhập
+              const newExample = missing.includes('example') && String(r.example || '').trim();
+              missing.forEach(k => {
+                if (k === 'synonyms') { if (Array.isArray(r.synonyms) && r.synonyms.length) w.synonyms = r.synonyms.map(String); }
+                else if (k === 'exampleVi') { if (newExample) return; if (w.example !== buildAutoExample(w.term, hit.deck)) w.exampleVi = trCache[trKey(w.example)] || w.exampleVi || ''; }
+                else if (String(r[k] || '').trim()) w[k] = String(r[k]).trim();
+              });
+              if (newExample) w.exampleVi = String(r.exampleVi || '').trim();
+              w.updatedAt = Date.now();
+            });
+            // Câu ví dụ do bạn tự nhập mà chưa có bản dịch
+            for (const { w } of batch) {
+              if (w.example && !w.exampleVi) w.exampleVi = await fastTranslate(w.example, state.decks.find(d => d.id === w.deckId));
+            }
+            saveState();
+          } catch (err) {
+            lastError = err.message;
+          }
+        }
+      }
+      const left = pending().length;
+      if (left) showToast(`<span>Còn ${left} từ chưa điền đủ${lastError ? `: ${escHtml(lastError)}` : ''}.</span>`, 'warn', 4500);
+      render();
+    }
+
     function applyWordInsertBatch(deckId, newItems, resolvedDupes, onDone) {
       const deck = state.decks.find(d => d.id === deckId);
       let addedCount = 0;
       let updatedCount = 0;
       let skippedCount = 0;
+      const startedAt = Date.now();
 
       const makeWordObj = (it, idx) => ({
         id: 'w' + Date.now() + '_' + idx + '_' + Math.random().toString(36).slice(2, 6),
@@ -3452,6 +3539,8 @@ let exSource = 'bank'; // 'bank' = tab Bài tập · 'roadmap' = Lần 3 của L
       });
 
       saveState();
+      const touched = state.words.filter(w => w.deckId === deckId && w.updatedAt >= startedAt).map(w => w.id);
+      if (touched.length) queueFillWords(touched);
       if (activeDeckId === deckId && activeTab === 'exercise') rebuildExercise(false);
       const parts = [];
       if (addedCount > 0) parts.push(`đã thêm <b>${addedCount}</b> từ mới`);
@@ -5623,13 +5712,14 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       stopTestTimer();
       const deck = getActiveDeck();
       if (!deck || !roadmapSession) return;
-      if (testCfg.lang !== 'vi-VN') testCfg.lang = langBase(deck.lang);
+      testCfg.lang = langBase(deck.lang);
       const sn = roadmapSession.testSnap;
       if (sn && Array.isArray(sn.questions) && sn.questions.length) {
         testQuestions = sn.questions; testIndex = sn.index; testAnswers = sn.answers; testGradedAll = sn.gradedAll;
         roadmapSession.testSnap = null;
       } else {
         testQuestions = buildRoadmapTestQuestions(deck, roadmapWordsOf(roadmapSession));
+        assignTestDirs(testQuestions);
         testIndex = 0;
         testGradedAll = false;
         testAnswers = testQuestions.map(() => ({ dictation: '', translation: '', checked: false }));
@@ -5780,17 +5870,20 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       }
         const q = testQuestions[testIndex] || testQuestions[0];
         const ans = testAnswers[testIndex] || { dictation: '', translation: '', checked: false };
-        const speakText = testCfg.lang === 'vi-VN' ? q.vi : q.target;
-        const expectedDictation = testCfg.lang === 'vi-VN' ? q.vi : q.target;
-        const expectedKeywords = testCfg.lang === 'vi-VN' ? q.keywordsTarget : q.keywordsVi;
+        if (q.pending) fillTestVi(q);
+        const viQ = q.dir === 'vi';
+        const qLang = viQ ? 'vi-VN' : testCfg.lang;
+        const speakText = viQ ? q.vi : q.target;
+        const expectedDictation = viQ ? q.vi : q.target;
+        const expectedKeywords = viQ ? q.keywordsTarget : q.keywordsVi;
         const mm = String(Math.floor(testTimeLeft / 60)).padStart(2, '0');
         const ss = String(testTimeLeft % 60).padStart(2, '0');
-        const dirLabel = testCfg.lang === 'vi-VN'
+        const dirLabel = viQ
           ? (ko ? 'Nghe Việt → chép Việt & dịch Hàn' : 'Nghe Việt → chép Việt & dịch Anh')
           : (ko ? 'Nghe Hàn → chép Hàn & dịch Việt' : 'Nghe Anh → chép Anh & dịch Việt');
 
         const noAudio = !!ans.noAudio;
-        const side = ans.side === 'vi' ? 'vi' : 'target';
+        const side = viQ ? 'vi' : 'target';
         const knownVi = testKnownVi(q);
         const promptText = side === 'vi' ? knownVi : q.target;
         const foreignName = ko ? 'tiếng Hàn' : 'tiếng Anh';
@@ -5799,7 +5892,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
           const sc = scoreTestAnswer(q, ans);
           const hint = noAudio
             ? (side === 'vi' ? q.target : (knownVi || (q.keywordsVi || []).join(', ')))
-            : (testCfg.lang === 'vi-VN' ? q.target : (knownVi || q.vi));
+            : (viQ ? q.target : (knownVi || q.vi));
           gradingHTML = `
             <div class="p-4 rounded-xl bg-black/35 border ${scoreBorder(sc.total)} space-y-3 text-sm">
               <div class="flex flex-wrap items-center gap-2">
@@ -5833,29 +5926,28 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
               </button>
             </div>
 
-            ${noAudio ? `
+            ${q.pending ? `<div class="text-sm text-[#9aa0a6] py-6 text-center">⏳ Đang chuẩn bị câu tiếng Việt...</div>` : noAudio ? `
               <div class="rounded-xl bg-amber-500/10 border border-amber-400/30 p-4 space-y-2">
                 <div class="text-[11px] font-semibold text-amber-300">🔇 Không nghe được — dịch thẳng câu này sang ${side === 'vi' ? foreignName : 'tiếng Việt'}:</div>
                 <div class="text-base leading-relaxed text-[#e3e3e3]">${escHtml(promptText)}</div>
               </div>
               ${ans.checked ? '' : `<div class="flex flex-wrap gap-2">
                 <button type="button" onclick="setTestNoAudio(false)" class="px-3.5 py-2 rounded-xl bg-[#a8c7fa]/20 text-[#a8c7fa] hover:bg-[#a8c7fa]/30 text-xs font-medium cursor-pointer">🔊 Quay lại nghe</button>
-                <button type="button" onclick="setTestNoAudio(true)" class="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium cursor-pointer">🔀 Đổi cách hiển thị</button>
               </div>`}
               <textarea id="inp-translation" oninput="onTestInput()" rows="3" placeholder="Dịch sang ${side === 'vi' ? foreignName : 'tiếng Việt'}..." class="w-full bg-black/35 border border-white/10 rounded-xl p-3 text-sm focus:outline-none focus:border-[#a8c7fa]">${escHtml(ans.translation)}</textarea>
             ` : `
               <div class="flex flex-wrap items-center gap-2.5">
-                <button type="button" onclick="speak('${escJs(speakText)}', '${testCfg.lang}', ttsPrefs.rateNormal)" class="px-4 py-2.5 rounded-xl bg-[#a8c7fa]/20 text-[#a8c7fa] hover:bg-[#a8c7fa]/30 text-sm font-medium flex items-center gap-2 cursor-pointer">
+                <button type="button" onclick="speak('${escJs(speakText)}', '${qLang}', ttsPrefs.rateNormal)" class="px-4 py-2.5 rounded-xl bg-[#a8c7fa]/20 text-[#a8c7fa] hover:bg-[#a8c7fa]/30 text-sm font-medium flex items-center gap-2 cursor-pointer">
                   <span>🔊</span><span>Nghe đọc</span>
                 </button>
-                <button type="button" onclick="speak('${escJs(speakText)}', '${testCfg.lang}', ttsPrefs.rateSlow)" class="px-4 py-2.5 rounded-xl bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 border border-emerald-400/25 text-sm font-medium flex items-center gap-2 cursor-pointer" title="Đọc chậm giống Duolingo">
+                <button type="button" onclick="speak('${escJs(speakText)}', '${qLang}', ttsPrefs.rateSlow)" class="px-4 py-2.5 rounded-xl bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 border border-emerald-400/25 text-sm font-medium flex items-center gap-2 cursor-pointer" title="Đọc chậm giống Duolingo">
                   <span>🐢</span><span>Đọc chậm</span>
                 </button>
                 ${ans.checked ? '' : `<button type="button" onclick="setTestNoAudio(true)" class="px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/15 text-sm font-medium text-[#d3d5d8] cursor-pointer" title="Hiện nguyên câu để dịch thẳng">🔇 Tạm thời không nghe được</button>`}
               </div>
               <div class="space-y-3">
-                <textarea id="inp-dictation" oninput="onTestInput()" rows="2" placeholder="1. Chép lại chính xác câu ${testCfg.lang === 'vi-VN' ? 'tiếng Việt' : (ko ? 'tiếng Hàn' : 'tiếng Anh')} bạn vừa nghe..." class="w-full bg-black/35 border border-white/10 rounded-xl p-3 text-sm focus:outline-none focus:border-[#a8c7fa]">${escHtml(ans.dictation)}</textarea>
-                <textarea id="inp-translation" oninput="onTestInput()" rows="2" placeholder="2. Dịch sang ${testCfg.lang === 'vi-VN' ? (ko ? 'tiếng Hàn' : 'tiếng Anh') : 'tiếng Việt'}..." class="w-full bg-black/35 border border-white/10 rounded-xl p-3 text-sm focus:outline-none focus:border-[#a8c7fa]">${escHtml(ans.translation)}</textarea>
+                <textarea id="inp-dictation" oninput="onTestInput()" rows="2" placeholder="1. Chép lại chính xác câu ${viQ ? 'tiếng Việt' : (ko ? 'tiếng Hàn' : 'tiếng Anh')} bạn vừa nghe..." class="w-full bg-black/35 border border-white/10 rounded-xl p-3 text-sm focus:outline-none focus:border-[#a8c7fa]">${escHtml(ans.dictation)}</textarea>
+                <textarea id="inp-translation" oninput="onTestInput()" rows="2" placeholder="2. Dịch sang ${viQ ? (ko ? 'tiếng Hàn' : 'tiếng Anh') : 'tiếng Việt'}..." class="w-full bg-black/35 border border-white/10 rounded-xl p-3 text-sm focus:outline-none focus:border-[#a8c7fa]">${escHtml(ans.translation)}</textarea>
               </div>
             `}
 
@@ -6562,6 +6654,38 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
     function closeFullDetail() { hideModal('detail-modal'); }
 
     // ================= TEST TAB (Đồng bộ ngôn ngữ & 6 cấp độ) =================
+    // dir: 'target' = câu Anh/Hàn -> dịch Việt · 'vi' = câu Việt -> dịch Anh/Hàn
+    function assignTestDirs(questions) {
+      questions.forEach(q => {
+        q.dir = testCfg.dir === 'random' ? (Math.random() < 0.5 ? 'vi' : 'target') : testCfg.dir;
+        if (q.dir !== 'vi') return;
+        const wid = q.wordId || q.fromWord;
+        const w = wid && state.words.find(x => x.id === wid);
+        if (!w) return;                                   // câu có sẵn: đã có bản tiếng Việt
+        if (trKey(q.target) === trKey(w.term)) { q.vi = w.meaning || ''; if (!q.vi) q.dir = 'target'; return; }
+        const known = w.exampleVi || trCache[trKey(q.target)];
+        if (known) q.vi = known; else q.pending = true;
+      });
+    }
+    const testViBusy = new Set();
+    async function fillTestVi(q) {
+      if (testViBusy.has(q)) return;
+      testViBusy.add(q);
+      const out = await fastTranslate(q.target, getActiveDeck());
+      const w = state.words.find(x => x.id === (q.wordId || q.fromWord));
+      if (out) {
+        q.vi = out;
+        trCache[trKey(q.target)] = out; trSaveCache();
+        if (w && w.example && trKey(w.example) === trKey(q.target)) { w.exampleVi = out; saveState(); }
+      } else if (w && w.meaning) {                        // không dịch được câu: hỏi riêng từ đó
+        q.target = w.term; q.vi = w.meaning;
+      } else q.dir = 'target';
+      q.pending = false;
+      persistTestProgress();
+      render();
+    }
+
+    function base0() { return langBase(getActiveDeck()?.lang); }
     function initTestSession(force = false) {
       stopTestTimer();
       if (activeTab === 'roadmap' && roadmapSession && roadmapSession.category === 'practice') { initRoadmapTest(); return; }
@@ -6569,7 +6693,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       if (!force && activeDeckId) {
         const b = (readDeckProgress(activeDeckId) || {}).bank;
         if (validTestSnap(b)) {
-          if (b.lang === 'vi-VN' || b.lang === testCfg.lang) testCfg.lang = b.lang;
+          testCfg.lang = base0();
           testQuestions = b.questions;
           testIndex = Math.max(0, Math.min(Number(b.index) || 0, b.questions.length - 1));
           testAnswers = b.answers;
@@ -6581,7 +6705,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       const deck = getActiveDeck();
       const base = langBase(deck?.lang);
       const lvl = deck?.level || getLevelsForLang(base)[0];
-      if (testCfg.lang !== 'vi-VN') testCfg.lang = base;
+      testCfg.lang = base;
 
       const bankByLevel = (TEST_BANK[base] && TEST_BANK[base][lvl]) || Object.values(TEST_BANK[base])[0];
       const questions = bankByLevel.map(q => ({ ...q }));
@@ -6606,6 +6730,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       });
 
       testQuestions = questions.slice(0, 5);
+      assignTestDirs(testQuestions);
       testIndex = 0;
       testGradedAll = false;
       testAnswers = testQuestions.map(() => ({ dictation: '', translation: '', checked: false }));
@@ -6641,12 +6766,11 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       const base = langBase(deck?.lang);
       const ko = isKorean(base);
       const langSel = document.getElementById('cfg-test-lang');
-      langSel.innerHTML = ko
-        ? `<option value="ko-KR">Tiếng Hàn (nghe Hàn → chép Hàn &amp; dịch Việt)</option>
-           <option value="vi-VN">Tiếng Việt (nghe Việt → chép Việt &amp; dịch Hàn)</option>`
-        : `<option value="en-US">Tiếng Anh (nghe Anh → chép Anh &amp; dịch Việt)</option>
-           <option value="vi-VN">Tiếng Việt (nghe Việt → chép Việt &amp; dịch Anh)</option>`;
-      langSel.value = (testCfg.lang === 'vi-VN') ? 'vi-VN' : base;
+      const fn = ko ? 'Hàn' : 'Anh';
+      langSel.innerHTML = `<option value="target">${fn} → Việt (nghe ${fn}, chép ${fn} &amp; dịch Việt)</option>
+        <option value="vi">Việt → ${fn} (nghe Việt, chép Việt &amp; dịch ${fn})</option>
+        <option value="random">🔀 Ngẫu nhiên (trộn cả hai chiều)</option>`;
+      langSel.value = testCfg.dir;
       document.getElementById('cfg-test-timer').checked = testCfg.useTimer;
       document.getElementById('cfg-test-seconds').value = String(testCfg.secondsPerQ);
       document.getElementById('cfg-test-mode').value = testCfg.mode;
@@ -6654,7 +6778,9 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
     }
     function closeTestSettings() { hideModal('test-settings-modal'); }
     function applyTestSettings() {
-      testCfg.lang = document.getElementById('cfg-test-lang').value;
+      testCfg.dir = document.getElementById('cfg-test-lang').value;
+      testCfg.lang = base0();
+      try { localStorage.setItem('vocab_test_dir', testCfg.dir); } catch (e) {}
       testCfg.useTimer = document.getElementById('cfg-test-timer').checked;
       testCfg.secondsPerQ = parseInt(document.getElementById('cfg-test-seconds').value, 10) || 60;
       testCfg.mode = document.getElementById('cfg-test-mode').value;
@@ -6728,10 +6854,10 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       return q.vi || '';
     }
     function scoreTestAnswer(q, ans) {
-      const viMode = testCfg.lang === 'vi-VN';
+      const viMode = q.dir === 'vi';
       let r;
       if (ans.noAudio) {
-        if (ans.side === 'vi') {
+        if (viMode) {
           const g = gradeDictationHTML(ans.translation || '', q.target);
           r = { write: null, trans: g.pct, total: g.pct, html: g.html };
         } else {
@@ -6767,7 +6893,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       if (!q || !ans || ans.checked) return;
       ans.noAudio = !!on;
       ans.translation = '';
-      if (on) ans.side = (testKnownVi(q) && Math.random() < 0.5) ? 'vi' : 'target';
+      if (on) ans.side = q.dir === 'vi' ? 'vi' : 'target';
       persistTestProgress();
       render();
     }
