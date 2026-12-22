@@ -1942,6 +1942,36 @@ let exSource = 'bank'; // 'bank' = tab Bài tập · 'roadmap' = Lần 3 của L
     function syncSaveCfg() { try { localStorage.setItem(SYNC_CFG_KEY, JSON.stringify(syncCfg)); } catch (e) {} }
     function syncHash(s) { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0; return h; }
     function syncItemHash(it) { const rest = Object.assign({}, it); delete rest.ts; return syncHash(JSON.stringify(rest)); }
+    // Mỗi dấu tick (kể cả BỎ tick) có mốc thời gian riêng: thao tác mới nhất thắng
+    function syncTrackTicks(sy) {
+      const first = !sy.tk, now = Date.now();
+      sy.tk = sy.tk || {};
+      state.todoDone = state.todoDone || {};
+      new Set([...Object.keys(state.todoDone), ...Object.keys(sy.tk)]).forEach(k => {
+        const v = !!state.todoDone[k], old = sy.tk[k];
+        if (!old) { if (v) sy.tk[k] = { v, t: first ? 1 : now }; }
+        else if (old.v !== v) sy.tk[k] = { v, t: Math.max(now, old.t + 1) };
+      });
+    }
+    function syncMergeTicks(r) {
+      const sy = state.sync;
+      let n = 0;
+      Object.entries(r.tk || {}).forEach(([k, x]) => {
+        if (sy.tk[k] && sy.tk[k].t >= x.t) return;
+        if (!!state.todoDone[k] !== x.v) n++;
+        state.todoDone[k] = x.v;
+        sy.tk[k] = { v: x.v, t: x.t };
+      });
+      // Dữ liệu từ bản cũ (chưa có mốc thời gian)
+      Object.entries(r.todoDone || {}).forEach(([k, v]) => { if (v && !sy.tk[k]) { state.todoDone[k] = true; sy.tk[k] = { v: true, t: 1 }; n++; } });
+      return n;
+    }
+    function rmTickKey(sess, id) { return `rm_${getLocalTodayIso()}_${sess.deckId}_${sess.category}_${id}`; }
+    function rmApplyTicks(sess) {
+      if (!sess || sess.readOnly) return;
+      sess.ids.forEach(id => { const k = rmTickKey(sess, id); if (k in state.todoDone) sess.ticks[id] = !!state.todoDone[k]; });
+    }
+
     function syncTrack() {
       const sy = state.sync = state.sync || { h: {}, del: {}, init: false };
       if (!sy.h) sy.h = {};
@@ -1958,6 +1988,7 @@ let exSource = 'bank'; // 'bank' = tab Bài tập · 'roadmap' = Lần 3 của L
       });
       scan(state.decks, 'd:');
       scan(state.words, 'w:');
+      syncTrackTicks(sy);
       Object.keys(sy.h).forEach(k => { if (!seen[k]) { sy.del[k] = now; delete sy.h[k]; } });
       Object.keys(sy.del).forEach(k => { if (now - sy.del[k] > 180 * 86400000) delete sy.del[k]; });
       sy.init = true;
@@ -2001,7 +2032,7 @@ let exSource = 'bank'; // 'bank' = tab Bài tập · 'roadmap' = Lần 3 của L
       n += syncApplyDel(state.decks, 'd:') + syncApplyDel(state.words, 'w:');
       const ids = new Set(state.decks.map(d => d.id));
       state.words = state.words.filter(w => ids.has(w.deckId));
-      Object.entries(r.todoDone || {}).forEach(([k, v]) => { if (v && !state.todoDone[k]) { state.todoDone[k] = true; n++; } });
+      n += syncMergeTicks(r);
       migrateState();
       return n;
     }
@@ -2089,7 +2120,8 @@ let exSource = 'bank'; // 'bank' = tab Bài tập · 'roadmap' = Lần 3 của L
           saveGeminiCfg(true);
           return true;
         }
-        geminiCfg.keys = Object.assign({ openrouter: '', groq: '', gemini: '' }, geminiCfg.keys, rk);
+        // Ô trống từ máy khác không được đè lên key đang có
+        Object.keys(rk).forEach(k => { if (String(rk[k] || '').trim()) geminiCfg.keys[k] = rk[k]; });
         if (data.provider) geminiCfg.provider = data.provider;
         if (data.model) geminiCfg.model = data.model;
         geminiCfg.customModel = data.customModel || '';
@@ -2150,17 +2182,17 @@ let exSource = 'bank'; // 'bank' = tab Bài tập · 'roadmap' = Lần 3 của L
           }
         }
         if (syncPending || changed || !remote || aiPush) {
-          const files = { [SYNC_FILE]: { content: JSON.stringify({ v: 1, at: Date.now(), decks: state.decks, words: state.words, todoDone: state.todoDone, del: state.sync.del, ai: aiField }) } };
+          const files = { [SYNC_FILE]: { content: JSON.stringify({ v: 1, at: Date.now(), decks: state.decks, words: state.words, todoDone: state.todoDone, tk: state.sync.tk, del: state.sync.del, ai: aiField }) } };
           if (syncCfg.gistId) await syncApi('/gists/' + syncCfg.gistId, { method: 'PATCH', body: JSON.stringify({ files }) });
           else syncCfg.gistId = (await syncApi('/gists', { method: 'POST', body: JSON.stringify({ description: 'Vocab Studio sync', public: false, files }) })).id;
         }
-        syncPending = false;
+        if (!syncAgain) syncPending = false;
         syncCfg.last = Date.now();
         syncSaveCfg();
         safeStorageSet('vocab_studio_v5', JSON.stringify(state), 'dữ liệu từ vựng');
         syncAiStatus(syncAiMsg || (syncCfg.ai === false ? 'Đang tắt đồng bộ API key.' : (aiPush ? 'Đã đồng bộ API key (mã hóa).' : (aiGot ? 'Đã nhận API key từ thiết bị khác.' : ''))));
         if (aiGot) showToast('<span>Đã nhận <b>API key AI</b> từ thiết bị khác.</span>', 'ok', 3200);
-        if (changed) { render(); showToast('<span>Đã cập nhật <b>' + changed + '</b> thay đổi từ thiết bị khác.</span>', 'ok', 3200); }
+        if (changed) { rmApplyTicks(roadmapSession); render(); showToast('<span>Đã cập nhật <b>' + changed + '</b> thay đổi từ thiết bị khác.</span>', 'ok', 3200); }
         else if (manual) showToast('<span>Đã đồng bộ xong.</span>', 'ok', 2400);
         syncRefreshUI();
       } catch (e) {
@@ -2198,7 +2230,7 @@ let exSource = 'bank'; // 'bank' = tab Bài tập · 'roadmap' = Lần 3 của L
       saveStateTimer = null;
       if (syncCfg.token) syncTrack();
       safeStorageSet('vocab_studio_v5', JSON.stringify(state), 'dữ liệu từ vựng');
-      if (syncCfg.token && !syncBusy) { syncPending = true; syncSchedule(5000); }
+      if (syncCfg.token) { syncPending = true; if (syncBusy) syncAgain = true; else syncSchedule(5000); }
     }
     // Gộp nhiều lần lưu liên tiếp thành 1 lần (tick từ, ghim, gõ...) để đỡ giật
     function saveState() {
@@ -4429,6 +4461,7 @@ async function callGeminiWithRetry(parts, maxOut = 4096, retries = 1) {
       if (map.groq) document.getElementById('ai-key-groq').value = map.groq;
       if (map.gemini) document.getElementById('ai-key-gemini').value = map.gemini;
       showToast('<span>Đã phân bổ API Key vào các ô tương ứng.</span>', 'ok', 2000);
+      autoSaveAiKeys();
     }
     function syncAiProviderUI() {
       const nextP = document.getElementById('ai-provider-select').value;
@@ -4437,6 +4470,19 @@ async function callGeminiWithRetry(parts, maxOut = 4096, retries = 1) {
       const curModel = (nextP === geminiCfg.provider) ? geminiCfg.model : defaultModel;
       populateAiModelSelect(nextP, curModel, nextP === geminiCfg.provider ? geminiCfg.customModel : '');
     }
+    // Tự lưu key ngay khi dán/gõ xong, không cần chờ bấm "Lưu cài đặt"
+    function autoSaveAiKeys() {
+      let changed = false;
+      Object.entries(readAllProviderKeyInputs()).forEach(([k, v]) => {
+        if (v && geminiCfg.keys[k] !== v) { geminiCfg.keys[k] = v; changed = true; }
+      });
+      if (!changed) return;
+      saveGeminiCfg();
+      updateAiKeyStatusBar();
+      if (syncCfg.token) { syncPending = true; syncSchedule(3000); }
+    }
+    document.addEventListener('change', e => { if (['ai-key-openrouter', 'ai-key-groq', 'ai-key-gemini'].includes(e.target.id)) autoSaveAiKeys(); });
+
     function openAiSettingsModal() {
       const p = geminiCfg.provider || 'openrouter';
       aiModalDraftProvider = p;
@@ -5466,6 +5512,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
         const idSet = new Set(roadmapSession.ids);
         list.forEach(w => { if (!idSet.has(w.id)) roadmapSession.ids.push(w.id); });
       }
+      rmApplyTicks(roadmapSession);
       startRoadmapEngine();
       persistRoadmapSession();
       render();
@@ -5849,11 +5896,15 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
     function toggleRoadmapTick(id) {
       if (!roadmapSession || roadmapSession.readOnly || (roadmapSession.locked || {})[id]) return;
       roadmapSession.ticks[id] = !roadmapSession.ticks[id];
+      state.todoDone[rmTickKey(roadmapSession, id)] = roadmapSession.ticks[id];
+      saveState();
       persistRoadmapSession();
       render();
     }
     function resetRoadmapTicks() {
       if (!roadmapSession) return;
+      roadmapSession.ids.forEach(id => { state.todoDone[rmTickKey(roadmapSession, id)] = false; });
+      saveState();
       roadmapSession.ticks = {};
       noteSettingsOpen = false;
       persistRoadmapSession();
@@ -6238,6 +6289,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
         w.updatedAt = now;
       });
       deck.rmPlan = null;
+      Object.keys(state.todoDone).forEach(k => { if (k.startsWith('rm_') && k.includes(`_${deck.id}_`)) state.todoDone[k] = false; });
       saveDeckProgress(deck.id, d => { d.rm = {}; d.rmActive = null; });
       leaveRoadmapSession();
       roadmapSelectedOffset = 0;
