@@ -4536,7 +4536,8 @@ async function callGeminiWithRetry(parts, maxOut = 4096, retries = 1) {
         contents: [{ role: 'user', parts }],
         generationConfig: {
           maxOutputTokens: maxOut,
-          ...(responseJson ? { responseMimeType: 'application/json' } : {})
+          ...(responseJson ? { responseMimeType: 'application/json' } : {}),
+          ...(!responseJson && model.includes('2.5-flash') ? { thinkingConfig: { thinkingBudget: 0 } } : {})
         }
       };
       const resp = await fetch(url, {
@@ -6225,6 +6226,19 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
            </div>`
       ).join('');
     }
+    function resetRoadmapOfDeck(deck) {
+      const fields = ['roadmapLearnedAt', 'roadmapLearnDueAt', 'roadmapStep', 'roadmapReviewStage', 'roadmapNextReviewAt', 'roadmapLastPracticeAt', 'roadmapLastSkimAt', 'roadmapLapses', 'rmDone'];
+      const now = Date.now();
+      state.words.forEach(w => {
+        if (w.deckId !== deck.id || !fields.some(f => f in w)) return;
+        fields.forEach(f => delete w[f]);
+        w.updatedAt = now;
+      });
+      deck.rmPlan = null;
+      saveDeckProgress(deck.id, d => { d.rm = {}; d.rmActive = null; });
+      leaveRoadmapSession();
+      roadmapSelectedOffset = 0;
+    }
     function saveRoadmapSetting() {
       const deck = getActiveDeck();
       if (deck) {
@@ -6232,9 +6246,16 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
         const testPerDay = Math.max(0, Math.min(100, parseInt(document.getElementById('roadmap-test-per-day').value, 10) || 0));
         const exercisePerDay = Math.max(0, Math.min(100, parseInt(document.getElementById('roadmap-exercise-per-day').value, 10) || 0));
         const rawIntervals = document.getElementById('roadmap-intervals').value.split(',').map(v => parseInt(v.trim(), 10)).filter(v => Number.isFinite(v) && v > 0).sort((a, b) => a - b).slice(0, 12);
+        const next = { newPerDay, testPerDay, exercisePerDay, intervals: rawIntervals.length ? rawIntervals : [1, 3, 7, 14, 30] };
+        const old = getRoadmapSettings(deck);
+        const changed = ['newPerDay', 'testPerDay', 'exercisePerDay'].some(k => old[k] !== next[k]) || old.intervals.join() !== next.intervals.join();
+        // Không đổi gì => giữ nguyên lộ trình đã lưu
+        if (!changed) { closeRoadmapModal(); return; }
+        const hasProgress = state.words.some(w => w.deckId === deck.id && (w.roadmapLearnedAt || w.roadmapLearnDueAt));
+        if (hasProgress && !confirm('Đổi cài đặt sẽ đưa lộ trình của bộ từ này về lại từ đầu (từ vựng vẫn giữ nguyên). Tiếp tục?')) return;
         deck.perDay = newPerDay;
-        deck.roadmapSettings = { newPerDay, testPerDay, exercisePerDay, intervals: rawIntervals.length ? rawIntervals : [1, 3, 7, 14, 30] };
-        if (deck.rmPlan && !rmPlanHasProgress(deck)) deck.rmPlan = null;
+        deck.roadmapSettings = next;
+        resetRoadmapOfDeck(deck);
         saveState();
       }
       closeRoadmapModal();
@@ -7336,6 +7357,23 @@ Trả về ĐÚNG 1 object JSON (không markdown):
       return `[Bản dịch tham khảo — gắn AI để dịch mượt hơn] Câu tiếng Anh mức ${deck?.level || 'B1'}${gloss}.`;
     }
 
+    // Dịch nhanh bằng Google Translate (không cần API key); lỗi/quá 4 giây thì trả về '' để dùng phương án dự phòng
+    async function fastTranslate(text, deck) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 4000);
+      try {
+        const sl = isKorean(deck?.lang) ? 'ko' : 'en';
+        const r = await fetch(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=${sl}&tl=vi&dt=t&q=${encodeURIComponent(text)}`, { signal: ctrl.signal });
+        if (!r.ok) return '';
+        const data = await r.json();
+        return (data?.[0] || []).map(x => x?.[0] || '').join('').trim();
+      } catch (e) {
+        return '';
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
     async function translateExercisePart(partKey) {
       if (!exCurrent) return;
       const deck = getActiveDeck();
@@ -7353,6 +7391,15 @@ Trả về ĐÚNG 1 object JSON (không markdown):
 
       const hintFallback = partKey === 'cloze' ? exCurrent.clozeVi : exCurrent.openVi;
 
+      exTransState[partKey] = { loading: true, text: '', error: '', open: true };
+      render();
+      const quick = await fastTranslate(rawSentence, deck);
+      if (quick) {
+        exTransState[partKey] = { loading: false, text: quick, error: '', open: true };
+        render();
+        return;
+      }
+
       if (!getProviderKey(geminiCfg.provider)) {
         const offlineText = hintFallback
           ? `${hintFallback} (Offline — gắn API AI để dịch sát từng chữ hơn)`
@@ -7362,8 +7409,6 @@ Trả về ĐÚNG 1 object JSON (không markdown):
         return;
       }
 
-      exTransState[partKey] = { loading: true, text: '', error: '', open: true };
-      render();
       try {
         const ko = isKorean(deck.lang);
         const prompt = `Dịch tự nhiên, chính xác câu ${ko ? 'tiếng Hàn' : 'tiếng Anh'} sau sang tiếng Việt (giữ nguyên sắc thái, nếu có chỗ trống ___ thì dịch sát nghĩa chỗ trống đó). Chỉ trả về bản dịch tiếng Việt, không giải thích dài dòng:
@@ -7418,18 +7463,23 @@ Trả về ĐÚNG 1 object JSON (không markdown):
       else if (trCache[key]) known = trCache[key];
       else if (knownVi) known = knownVi;
       if (known) { trUi[uiKey] = { open: true, text: known }; render(); return; }
-      if (!getProviderKey(geminiCfg.provider)) { trUi[uiKey] = { open: true, text: trOfflineGloss(text, deck) }; render(); return; }
       trUi[uiKey] = { open: true, loading: true };
       render();
+      const save = out => {
+        trCache[key] = out;
+        trSaveCache();
+        if (word && word.example && trKey(word.example) === key) { word.exampleVi = out; word.updatedAt = Date.now(); saveState(); }
+        trUi[uiKey] = { open: true, text: out };
+      };
+      const quick = await fastTranslate(text, deck);
+      if (quick) { save(quick); render(); return; }
+      if (!getProviderKey(geminiCfg.provider)) { trUi[uiKey] = { open: true, text: trOfflineGloss(text, deck) }; render(); return; }
       try {
         const ko = isKorean(deck?.lang);
         const prompt = `Dịch tự nhiên, chính xác câu ${ko ? 'tiếng Hàn' : 'tiếng Anh'} sau sang tiếng Việt (giữ nguyên sắc thái). Chỉ trả về bản dịch tiếng Việt, không giải thích:\n"${text}"`;
         const out = String(await callGeminiGenerate([{ text: prompt }], null, false, 512)).replace(/^["'“”]|["'“”]$/g, '').trim();
         if (!out) throw new Error('AI không trả về bản dịch');
-        trCache[key] = out;
-        trSaveCache();
-        if (word && word.example && trKey(word.example) === key) { word.exampleVi = out; word.updatedAt = Date.now(); saveState(); }
-        trUi[uiKey] = { open: true, text: out };
+        save(out);
       } catch (err) {
         trUi[uiKey] = { open: true, text: trOfflineGloss(text, deck), error: err.message };
       }
