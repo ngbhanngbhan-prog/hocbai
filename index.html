@@ -5738,6 +5738,46 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       });
       return res;
     }
+    // ===== Phần 3: mỗi từ đã chọn = 1 câu hỏi =====
+    let exMore = { inputs: {}, graded: false };
+    function exMoreItem(w, ko) {
+      const ex = String(w.example || ''), term = String(w.term || '').replace(/[\(\[（].*?[\)\]）]/g, '').trim();
+      const forms = [term];
+      const c = ko ? koConjugate(w.term, w.pos, w.meaning) : null;
+      if (c) c.list.forEach(x => forms.push(x[1]));
+      const hit = forms.sort((a, b) => b.length - a.length).find(f => f && ex.toLowerCase().includes(f.toLowerCase()));
+      if (!hit) return { sentence: '___', answer: term };
+      const i = ex.toLowerCase().indexOf(hit.toLowerCase());
+      return { sentence: ex.slice(0, i) + '___' + ex.slice(i + hit.length), answer: ex.slice(i, i + hit.length) };
+    }
+    function renderExMore(words, ko) {
+      if (!words.length) return '';
+      let right = 0;
+      const rows = words.map((w, n) => {
+        const q = exMoreItem(w, ko), val = exMore.inputs[w.id] || '';
+        const ok = normalizeWord(val) === normalizeWord(q.answer);
+        if (ok) right++;
+        const [before, after] = [q.sentence.split('___')[0], q.sentence.split('___').slice(1).join('___')];
+        return `<div class="py-2.5 border-b border-white/10"><div class="text-xs text-[#9aa0a6]">Câu ${n + 1} · Gợi ý: ${escHtml(w.meaning || '')}</div>
+          <div class="text-[15px] leading-loose">${escHtml(before)}<input type="text" value="${escHtml(val)}" ${exMore.graded ? 'readonly' : ''} oninput="exMore.inputs['${escJs(w.id)}']=this.value" placeholder="điền từ..." class="mx-1 px-2.5 py-0.5 rounded-lg bg-black/40 border ${exMore.graded ? (ok ? 'border-emerald-400' : 'border-red-400') : 'border-white/25'} w-36 text-sm" />${escHtml(after)}</div>
+          ${exMore.graded && !ok ? `<div class="text-xs text-emerald-300">Đáp án: <b>${escHtml(q.answer)}</b></div>` : ''}</div>`;
+      }).join('');
+      return `<div class="glass-card rounded-2xl p-5 space-y-3"><h3 class="font-semibold text-sm text-[#a8c7fa]">Phần 3: Điền từ (${words.length} câu)</h3>${rows}
+        ${exMore.graded ? `<div class="text-sm font-semibold">Đúng ${right}/${words.length}</div>` : ''}
+        <button type="button" onclick="toggleExMoreGrade()" class="px-5 py-2.5 rounded-xl bg-[#a8c7fa] text-[#062e6f] text-sm font-semibold cursor-pointer">${exMore.graded ? '🔄 Làm lại phần 3' : 'Chấm phần 3'}</button></div>`;
+    }
+    function toggleExMoreGrade() {
+      if (exMore.graded) exMore = { inputs: {}, graded: false }; else exMore.graded = true;
+      render();
+    }
+    function exSelectAll() {
+      const all = state.words.filter(w => w.deckId === activeDeckId).map(w => w.id);
+      exSelectedIds = all.every(id => exSelectedIds.includes(id)) ? all.slice(0, 3) : all;
+      exMore = { inputs: {}, graded: false };
+      rebuildExercise(true);
+      render();
+    }
+
     function buildExerciseContent(deck, base, ko, allWords, rm) {
       let content = '';
       let rmExHeader = '';
@@ -5766,6 +5806,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="text-xs font-semibold text-[#a8c7fa]">Chọn từ bạn muốn luyện tập (${escHtml(deck.level)} • ${escHtml(getStyleShortLabel(base, deck.style))}):</div>
                 <div class="flex items-center gap-1.5">
+                  ${allWords.length ? `<button type="button" onclick="exSelectAll()" class="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-emerald-300 cursor-pointer">${allWords.every(w => exSelectedIds.includes(w.id)) ? 'Bỏ chọn tất cả' : '✅ Chọn tất cả'}</button>` : ''}
                   <button type="button" onclick="exShowHint=!exShowHint; render()" class="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-[#d3d5d8] cursor-pointer">${exShowHint ? 'Ẩn dịch gợi ý' : 'Hiện dịch gợi ý'}</button>
                   <button type="button" onclick="nextExerciseVariant()" class="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-[#a8c7fa] cursor-pointer">🔀 Đổi đề</button>
                 </div>
@@ -5841,6 +5882,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
                 }
               </div>
             </div>
+            ${rm ? '' : renderExMore(allWords.filter(w => exSelectedIds.includes(w.id)), ko)}
           </div>
         `;
       
