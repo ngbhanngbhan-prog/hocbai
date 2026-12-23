@@ -5388,11 +5388,21 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
     function rmCmp(a, b) {
       return String(a.due).localeCompare(String(b.due)) || (Number(b.pinned) - Number(a.pinned)) || a.added.localeCompare(b.added);
     }
+    function rmTake(list, date, quota) {
+      if (!quota) return [];
+      const onTime = list.filter(r => r.due === date);
+      const late = list.filter(r => r.due < date);
+      const room = Math.max(quota - onTime.length, Math.min(late.length, Math.ceil(quota / 2)));
+      // Phần trễ lịch: nửa vừa trễ gần đây nhất, nửa nợ lâu nhất
+      const k = Math.max(0, Math.min(room, late.length));
+      const recent = late.slice(late.length - Math.ceil(k / 2));
+      return [...onTime, ...recent, ...late.slice(0, k - recent.length)].map(r => r.id);
+    }
     function rmPick(records, date, cfg) {
       const due = records.filter(r => r.due <= date).sort(rmCmp);
       return {
-        practice: due.filter(r => r.step === 0).slice(0, cfg.testPerDay).map(r => r.id),
-        exercise: due.filter(r => r.step === 1).slice(0, cfg.exercisePerDay).map(r => r.id),
+        practice: rmTake(due.filter(r => r.step === 0), date, cfg.testPerDay),
+        exercise: rmTake(due.filter(r => r.step === 1), date, cfg.exercisePerDay),
         skim: due.filter(r => r.step >= 2).map(r => r.id)
       };
     }
@@ -5407,11 +5417,47 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       if (!p) return false;
       return state.words.some(w => w.deckId === deck.id && (w.roadmapLearnedAt === p.date || (w.rmDone && Object.values(w.rmDone).includes(p.date))));
     }
+    function rmRecoverTicks(deck, today) {
+      let n = 0;
+      const head = `_${deck.id}_new_`;
+      Object.entries(state.todoDone || {}).forEach(([k, v]) => {
+        if (!v || !k.startsWith('rm_') || k.slice(13, 13 + head.length) !== head) return;
+        const date = k.slice(3, 13);
+        const w = date < today && state.words.find(x => x.id === k.slice(13 + head.length) && x.deckId === deck.id);
+        if (!w || w.roadmapLearnedAt || (w.roadmapLearnDueAt && w.roadmapLearnDueAt > date)) return;
+        w.roadmapLearnedAt = date;
+        w.roadmapStep = 0;
+        w.roadmapReviewStage = 0;
+        w.roadmapNextReviewAt = rmNextDue(date, 0, getRoadmapSettings(deck).intervals, date);
+        delete w.roadmapLearnDueAt;
+        w.updatedAt = Date.now();
+        n++;
+      });
+      return n;
+    }
+    function rmTopUp(deck, today, cfg) {
+      const plan = deck.rmPlan;
+      const records = rmRecords(deck);
+      const pick = rmPick(records, today, cfg);
+      const onTime = new Set(records.filter(r => r.due === today).map(r => r.id));
+      const quota = { practice: cfg.testPerDay, exercise: cfg.exercisePerDay, skim: Infinity };
+      let added = 0;
+      Object.keys(quota).forEach(cat => pick[cat].forEach(id => {
+        if (plan[cat].includes(id) || (!onTime.has(id) && plan[cat].length >= quota[cat])) return;
+        plan[cat].push(id);
+        added++;
+      }));
+      return added;
+    }
     // Kế hoạch của HÔM NAY được chốt cố định cả ngày (số từ không tự nhảy về 0 khi làm xong)
     function ensureRoadmapPlan(deck) {
       const today = getLocalTodayIso();
-      if (deck.rmPlan && deck.rmPlan.date === today) return deck.rmPlan;
       const cfg = getRoadmapSettings(deck);
+      const recovered = rmRecoverTicks(deck, today);
+      if (deck.rmPlan && deck.rmPlan.date === today) {
+        if (rmTopUp(deck, today, cfg) || recovered) saveState();
+        return deck.rmPlan;
+      }
       const words = state.words.filter(w => w.deckId === deck.id);
       const byAdded = (a, b) => String(a.addedAt || '').localeCompare(String(b.addedAt || '')) || String(a.term || '').localeCompare(String(b.term || ''));
       const relearn = words.filter(w => !w.roadmapLearnedAt && w.roadmapLearnDueAt && w.roadmapLearnDueAt <= today)
@@ -5490,6 +5536,26 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       const label = !words.length ? 'Không có nhiệm vụ' : preview ? 'Xem trước' : done ? '✓ Đã hoàn thành · xem lại từ' : (resume ? `Tiếp tục · ${resume}` : action);
       return `<button type="button" ${words.length ? `onclick="openRoadmapSession('${escJs(deckId)}','${category}','${targetDate}')"` : 'disabled'} class="text-left w-full rounded-2xl border ${colors} p-4 sm:p-5 min-w-0 hover:border-white/25 transition disabled:opacity-50"><div class="text-4xl sm:text-5xl font-bold tabular-nums ${numberColor}">${words.length}</div><div class="text-base font-semibold text-[#e3e3e3] mt-1">${title}</div><div class="text-[11px] text-[#9aa0a6] mt-1 leading-relaxed">${subtitle}</div><div class="mt-3 text-sm font-semibold ${numberColor}">${label} →</div></button>`;
     }
+    let rmScheduleOpen = false;
+    function rmScheduleHTML(deck) {
+      const today = getLocalTodayIso();
+      const byId = new Map(state.words.map(w => [w.id, w]));
+      const groups = {};
+      rmRecords(deck).forEach(r => (groups[r.anchor] = groups[r.anchor] || []).push(r));
+      const days = Object.keys(groups).sort().reverse().slice(0, 30);
+      if (!days.length) return '';
+      const plan = ensureRoadmapPlan(deck);
+      const inPlan = new Set([...plan.practice, ...plan.exercise, ...plan.skim]);
+      const when = r => {
+        const step = r.step === 0 ? 'Kiểm tra' : r.step === 1 ? 'Bài tập' : 'Xem lại';
+        if (r.due > today) return `${step} ngày ${fmtDateVN(r.due)}`;
+        return inPlan.has(r.id) ? `${step} hôm nay` : `${step}: trễ lịch, đang chờ tới lượt`;
+      };
+      return `<details ${rmScheduleOpen ? 'open' : ''} ontoggle="rmScheduleOpen=this.open" class="rounded-xl bg-white/[0.035] border border-white/10 p-3 text-xs">
+        <summary class="cursor-pointer font-semibold text-[#d3d5d8]">Lịch ôn các từ đã học</summary>
+        ${days.map(day => `<div class="mt-3"><div class="font-semibold text-[#a8c7fa]">Học ngày ${fmtDateVN(day)}</div>${groups[day].map(r => `<div class="flex justify-between gap-3 py-1 border-b border-white/5"><span>${escHtml(byId.get(r.id)?.term || '')}</span><span class="text-[#9aa0a6] text-right">${when(r)}</span></div>`).join('')}</div>`).join('')}
+      </details>`;
+    }
     let rmAutoRestored = {};
     function renderRoadmapDashboard(deck) {
       if (!roadmapSession && !rmAutoRestored[deck.id]) {
@@ -5531,8 +5597,9 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
         </div>
         <div><div class="text-sm font-semibold mb-2">Chọn ngày (ngày sau chỉ để xem trước)</div><div class="flex gap-2 overflow-x-auto pb-1">${dayButtons}</div></div>
         <div class="flex flex-wrap items-center justify-between gap-2"><div><div class="font-semibold text-[#e3e3e3]">Nhiệm vụ ngày ${fmtDateVN(data.targetDate)}</div><div class="text-[11px] text-[#9aa0a6]">${roadmapSelectedOffset === 0 ? 'Số từ của hôm nay được chốt cả ngày: làm xong thì ô nhiệm vụ tối màu, số không về 0.' : `Xem trước ${roadmapSelectedOffset} ngày (chỉ đọc, chưa làm được). Số từ có thể thay đổi theo kết quả các ngày trước.`}</div></div></div>
-        <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">${roadmapTaskCard('Lần 1 · Học từ', `${data.status.new.done}/${data.status.new.total} từ đã học · ${cfg.newPerDay} từ mới/ngày (từ làm sai được thêm vào)`, data.newWords, 'new', deck.id, data.targetDate, 'new', rmResume('new'), data.status.new, preview)}${roadmapTaskCard('Lần 2 · Kiểm tra', `${data.status.practice.done}/${data.status.practice.total} từ đã kiểm tra · tối đa ${cfg.testPerDay} từ/ngày, từ ghim ưu tiên`, data.practiceWords, 'practice', deck.id, data.targetDate, 'practice', rmResume('practice'), data.status.practice, preview)}${roadmapTaskCard('Lần 3 · Bài tập', `${data.status.exercise.done}/${data.status.exercise.total} từ đã làm · tối đa ${cfg.exercisePerDay} từ/ngày`, data.exerciseWords, 'exercise', deck.id, data.targetDate, 'exercise', rmResume('exercise'), data.status.exercise, preview)}${roadmapTaskCard('Lần 4+ · Xem lại', `${data.status.skim.done}/${data.status.skim.total} từ đã xem · tất cả từ đến hạn, không giới hạn`, data.skimWords, 'skim', deck.id, data.targetDate, 'skim', rmResume('skim'), data.status.skim, preview)}</div>
-        <div class="rounded-xl bg-white/[0.035] border border-white/10 p-3 text-[11px] text-[#9aa0a6] leading-relaxed"><b class="text-[#d3d5d8]">Cách chạy:</b> chu kỳ ${cfg.intervals.join(' · ')} tính từ ngày học (ngày học là ngày 1): kiểm tra ở ngày ${cfg.intervals[1] ?? '?'}, bài tập ngày ${cfg.intervals[2] ?? '?'}, từ đó chỉ xem lại. Mỗi bước có hạn mức/ngày, từ đến hạn mà chưa làm kịp sẽ dồn sang ngày sau (đến hạn sớm nhất làm trước, từ ghim ưu tiên). Từ đạt từ 50% trở lên sang bước kế tiếp, dưới 50% quay lại Học từ ngay hôm đó.</div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">${roadmapTaskCard('Lần 1 · Học từ', `${data.status.new.done}/${data.status.new.total} từ đã học · ${cfg.newPerDay} từ mới/ngày (từ làm sai được thêm vào)`, data.newWords, 'new', deck.id, data.targetDate, 'new', rmResume('new'), data.status.new, preview)}${roadmapTaskCard('Lần 2 · Kiểm tra', `${data.status.practice.done}/${data.status.practice.total} từ đã kiểm tra · hạn mức ${cfg.testPerDay} từ/ngày, từ đúng lịch lấy đủ`, data.practiceWords, 'practice', deck.id, data.targetDate, 'practice', rmResume('practice'), data.status.practice, preview)}${roadmapTaskCard('Lần 3 · Bài tập', `${data.status.exercise.done}/${data.status.exercise.total} từ đã làm · hạn mức ${cfg.exercisePerDay} từ/ngày`, data.exerciseWords, 'exercise', deck.id, data.targetDate, 'exercise', rmResume('exercise'), data.status.exercise, preview)}${roadmapTaskCard('Lần 4+ · Xem lại', `${data.status.skim.done}/${data.status.skim.total} từ đã xem · tất cả từ đến hạn, không giới hạn`, data.skimWords, 'skim', deck.id, data.targetDate, 'skim', rmResume('skim'), data.status.skim, preview)}</div>
+        ${roadmapSelectedOffset === 0 ? rmScheduleHTML(deck) : ''}
+        <div class="rounded-xl bg-white/[0.035] border border-white/10 p-3 text-[11px] text-[#9aa0a6] leading-relaxed"><b class="text-[#d3d5d8]">Cách chạy:</b> chu kỳ ${cfg.intervals.join(' · ')} tính từ ngày học (ngày học là ngày 1): kiểm tra ở ngày ${cfg.intervals[1] ?? '?'}, bài tập ngày ${cfg.intervals[2] ?? '?'}, từ đó chỉ xem lại. Từ đúng lịch hôm nay luôn được lấy đủ, kể cả khi vượt hạn mức. Từ trễ lịch bù vào sau (một nửa mới trễ, một nửa nợ lâu nhất), nên có ngày số từ nhiều hơn hạn mức. Từ đạt từ 50% trở lên sang bước kế tiếp, dưới 50% quay lại Học từ ngay hôm đó.</div>
       </div>`;
     }
     // ================= LƯU TIẾN ĐỘ HỌC / KIỂM TRA / NÓI (thoát ra vào lại vẫn làm tiếp) =================
