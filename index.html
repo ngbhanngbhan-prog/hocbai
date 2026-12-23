@@ -2909,7 +2909,7 @@ let exSource = 'bank'; // 'bank' = tab Bài tập · 'roadmap' = Lần 3 của L
         testCfg.lang = langBase(deck.lang);
       }
       const deckWords = state.words.filter(w => w.deckId === id);
-      exSelectedIds = deckWords.slice(0, 3).map(w => w.id);
+      exSelectedIds = exLoadCache()[id]?.set?.ids || deckWords.slice(0, EX_SET_SIZE).map(w => w.id);
       exGraded = false;
       exTransState = { cloze: { loading: false, text: '', error: '', open: false }, open: { loading: false, text: '', error: '', open: false } };
       exInputs = { q1: '', q2a: '', q2b: '' };
@@ -2948,7 +2948,7 @@ let exSource = 'bank'; // 'bank' = tab Bài tập · 'roadmap' = Lần 3 của L
       if (tab === 'test') initTestSession();
       if (tab === 'exercise') {
         if (!exSelectedIds.length) {
-          exSelectedIds = state.words.filter(w => w.deckId === activeDeckId).slice(0, 3).map(w => w.id);
+          exSelectedIds = state.words.filter(w => w.deckId === activeDeckId).slice(0, EX_SET_SIZE).map(w => w.id);
         }
         rebuildExercise(false);
       }
@@ -5512,7 +5512,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
         const sv = rmSaved[c];
         if (!sv || sv.targetDate !== data.targetDate) return '';
         if (c === 'practice') return sv.test && validTestSnap(sv.test) ? `${sv.test.answers.filter(a => a.checked).length}/${sv.test.questions.length} câu` : '';
-        if (c === 'exercise') { const n = Math.ceil((sv.ids || []).length / 3); const d = Object.keys((sv.ex && sv.ex.done) || {}).length; return d || (sv.ex && sv.ex.chunk) ? `${d}/${n} bộ` : ''; }
+        if (c === 'exercise') { const n = rmChunkCount((sv.ids || []).length); const d = Object.keys((sv.ex && sv.ex.done) || {}).length; return d || (sv.ex && sv.ex.chunk) ? `${d}/${n} bộ` : ''; }
         const n = Object.values(sv.ticks || {}).filter(Boolean).length;
         return n ? `${n}/${(sv.ids || []).length} từ đã tick` : '';
       };
@@ -5738,155 +5738,311 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       });
       return res;
     }
-    // ===== Phần 3: mỗi từ đã chọn = 1 câu hỏi =====
-    let exMore = { inputs: {}, graded: false };
-    function exMoreItem(w, ko) {
-      const ex = String(w.example || ''), term = String(w.term || '').replace(/[\(\[（].*?[\)\]）]/g, '').trim();
-      const forms = [term];
-      const c = ko ? koConjugate(w.term, w.pos, w.meaning) : null;
-      if (c) c.list.forEach(x => forms.push(x[1]));
-      const hit = forms.sort((a, b) => b.length - a.length).find(f => f && ex.toLowerCase().includes(f.toLowerCase()));
-      if (!hit) return { sentence: '___', answer: term };
-      const i = ex.toLowerCase().indexOf(hit.toLowerCase());
-      return { sentence: ex.slice(0, i) + '___' + ex.slice(i + hit.length), answer: ex.slice(i, i + hit.length) };
+    // ================= EXERCISE ENGINE: AI ra đề, chia 20 / 50 / 30 =================
+    // Phần 1 (20%): câu ngắn, dễ nhất, KHÔNG gợi ý từ
+    // Phần 2 (50%): một bài văn dài, có hộp từ gợi ý riêng của phần này
+    // Phần 3 (30%): câu khó nhất, KHÔNG gợi ý
+    const EX_CACHE_KEY = 'vocab_ex_sets_v2';
+    const EX_MAX_WORDS = 30;
+    const EX_SET_SIZE = 10;
+    let exLoading = '';      // khóa của đề đang được tạo
+    let exError = { key: '', msg: '' };
+    let exShowPicker = false;
+
+    function exSplit(n) {
+      if (n <= 0) return [0, 0, 0];
+      if (n === 1) return [0, 0, 1];
+      if (n === 2) return [0, 1, 1];
+      const quota = [n * 2 / 10, n * 5 / 10, n * 3 / 10];
+      const out = quota.map(Math.floor);
+      const order = [1, 2, 0].sort((a, b) => (quota[b] - out[b]) - (quota[a] - out[a]));
+      for (let i = 0; out[0] + out[1] + out[2] < n; i++) out[order[i]]++;
+      out.forEach((v, i) => { if (!v) { out[i] = 1; out[out.indexOf(Math.max(...out))]--; } });
+      return out;
     }
-    function renderExMore(words, ko) {
-      if (!words.length) return '';
-      let right = 0;
-      const rows = words.map((w, n) => {
-        const q = exMoreItem(w, ko), val = exMore.inputs[w.id] || '';
-        const ok = normalizeWord(val) === normalizeWord(q.answer);
-        if (ok) right++;
-        const [before, after] = [q.sentence.split('___')[0], q.sentence.split('___').slice(1).join('___')];
-        return `<div class="py-2.5 border-b border-white/10"><div class="text-xs text-[#9aa0a6]">Câu ${n + 1} · Gợi ý: ${escHtml(w.meaning || '')}</div>
-          <div class="text-[15px] leading-loose">${escHtml(before)}<input type="text" value="${escHtml(val)}" ${exMore.graded ? 'readonly' : ''} oninput="exMore.inputs['${escJs(w.id)}']=this.value" placeholder="điền từ..." class="mx-1 px-2.5 py-0.5 rounded-lg bg-black/40 border ${exMore.graded ? (ok ? 'border-emerald-400' : 'border-red-400') : 'border-white/25'} w-36 text-sm" />${escHtml(after)}</div>
-          ${exMore.graded && !ok ? `<div class="text-xs text-emerald-300">Đáp án: <b>${escHtml(q.answer)}</b></div>` : ''}</div>`;
-      }).join('');
-      return `<div class="glass-card rounded-2xl p-5 space-y-3"><h3 class="font-semibold text-sm text-[#a8c7fa]">Phần 3: Điền từ (${words.length} câu)</h3>${rows}
-        ${exMore.graded ? `<div class="text-sm font-semibold">Đúng ${right}/${words.length}</div>` : ''}
-        <button type="button" onclick="toggleExMoreGrade()" class="px-5 py-2.5 rounded-xl bg-[#a8c7fa] text-[#062e6f] text-sm font-semibold cursor-pointer">${exMore.graded ? '🔄 Làm lại phần 3' : 'Chấm phần 3'}</button></div>`;
+    function exCleanTerm(t) { return String(t || '').replace(/[\(\[（].*?[\)\]）]/g, '').trim(); }
+    function exWordsNow() {
+      return state.words.filter(w => w.deckId === activeDeckId && exSelectedIds.includes(w.id));
     }
-    function toggleExMoreGrade() {
-      if (exMore.graded) exMore = { inputs: {}, graded: false }; else exMore.graded = true;
+    function exContextKey() {
+      return [activeDeckId, exSource, ...[...exSelectedIds].sort()].join('|');
+    }
+    function exLoadCache() {
+      const c = safeParseJsonOrNull(localStorage.getItem(EX_CACHE_KEY));
+      return (c && typeof c === 'object') ? c : {};
+    }
+    function exSaveCache() {
+      if (exSource !== 'bank' || !exCurrent || !activeDeckId) return;
+      const c = exLoadCache();
+      c[activeDeckId] = { set: exCurrent, inputs: exInputs, graded: exGraded };
+      safeStorageSet(EX_CACHE_KEY, JSON.stringify(c), 'đề bài tập');
+    }
+    function exApplySet(set, inputs, graded) {
+      exCurrent = set || null;
+      exInputs = { ...(inputs || {}) };
+      exGraded = !!graded;
+      exActiveBlank = set?.p2?.items?.[0]?.key || '';
+      if (set) exBankOrder = set.bank || [];
+    }
+    function exAllItems(set = exCurrent) {
+      return set ? [...set.p1, ...(set.p2 ? set.p2.items : []), ...set.p3] : [];
+    }
+    // Chỉ khôi phục đề đã tạo, không tự gọi AI (tránh tốn lượt)
+    function rebuildExercise() {
+      const deck = getActiveDeck();
+      if (!deck) return;
+      exSource = 'bank';
+      const all = state.words.filter(w => w.deckId === deck.id);
+      exSelectedIds = exSelectedIds.filter(id => all.some(w => w.id === id));
+      if (!exSelectedIds.length) exSelectedIds = all.slice(0, EX_SET_SIZE).map(w => w.id);
+      const saved = exLoadCache()[deck.id];
+      const ok = saved && saved.set && saved.set.level === deck.level &&
+        [...saved.set.ids].sort().join() === [...exSelectedIds].sort().join();
+      exApplySet(ok ? saved.set : null, ok ? saved.inputs : null, ok && saved.graded);
+    }
+
+    function exBuildPrompt(deck, groups) {
+      const ko = isKorean(deck.lang);
+      const lang = ko ? 'tiếng Hàn' : 'tiếng Anh';
+      const list = g => JSON.stringify(g.map(x => ({ key: x.key, term: x.term, meaning: x.meaning, pos: x.pos })));
+      const p2Len = ko ? `${Math.max(8, groups[1].length + 4)} câu trở lên` : `${Math.max(120, groups[1].length * 30)} đến ${Math.max(180, groups[1].length * 40)} từ`;
+      return `Bạn là người ra đề ${lang} cho người Việt. Trình độ người học: ${deck.level}. Phong cách: ${getStyleShortLabel(deck.lang, deck.style)}.
+Mỗi từ được giao cho đúng một chỗ trống ở đúng phần của nó. "answer" là đúng chuỗi ký tự cần điền (dạng đã chia của "term"${ko ? ', chia đuôi đúng ngữ pháp' : ''}). "accept" là các cách viết khác cũng đúng hoàn toàn (thường để rỗng).
+
+PHẦN 1, DỄ NHẤT, người học KHÔNG được gợi ý từ: mỗi từ một câu ngắn (tối đa ${ko ? '8 cụm' : '12 từ'}), từ vựng xung quanh dễ hơn ${deck.level}. Ngữ cảnh phải rõ đến mức chỉ có thể điền đúng từ đó, không điền được từ khác trong danh sách. ${ko ? 'Chỉ dùng đuôi câu đơn giản.' : 'Giữ từ ở dạng nguyên gốc.'}
+Từ phần 1: ${list(groups[0])}
+
+PHẦN 2, TRUNG BÌNH: viết MỘT bài văn liền mạch, có tiêu đề, dài ${p2Len}, ở trình độ ${deck.level}. Đánh dấu mỗi chỗ trống bằng {{key}}, mỗi key xuất hiện đúng một lần, rải đều khắp bài. Các đáp án không được xuất hiện ở bất kỳ chỗ nào khác trong bài.
+Từ phần 2: ${list(groups[1])}
+
+PHẦN 3, KHÓ NHẤT, KHÔNG gợi ý: mỗi từ một tình huống 2 câu trở lên, cao hơn ${deck.level} một bậc. Phải suy luận từ ý (nguyên nhân, tương phản, hàm ý) mới ra từ, không được dùng định nghĩa hay từ đồng nghĩa làm lộ đáp án, nhưng vẫn chỉ có một đáp án hợp lý. ${ko ? 'Đáp án phải cần chia đuôi/định ngữ/phó từ phức tạp.' : 'Ưu tiên chỗ cần đổi thì, số hoặc từ loại.'}
+Từ phần 3: ${list(groups[2])}
+
+Trong p1 và p3, mỗi "sentence" có đúng một chỗ trống viết là ___ và không chứa đáp án. "vi" là bản dịch tiếng Việt của câu đã điền. "why" giải thích ngắn bằng tiếng Việt vì sao là từ đó và vì sao chia như vậy. Phần nào không có từ thì trả mảng rỗng (p2 là null).
+Chỉ trả về JSON:
+{"p1":[{"key":"","sentence":"","answer":"","accept":[],"vi":"","why":""}],
+"p2":{"title":"","text":"... {{key}} ...","vi":"bản dịch cả bài","items":[{"key":"","answer":"","accept":[],"why":""}]},
+"p3":[{"key":"","sentence":"","answer":"","accept":[],"vi":"","why":""}]}`;
+    }
+
+    // Kiểm đề AI trả về; sai thì ném lỗi để tạo lại
+    function exValidate(raw, groups) {
+      const fail = m => { throw new Error('Đề AI trả về chưa đạt: ' + m); };
+      const has = (text, ans) => isKorean(getActiveDeck()?.lang)
+        ? String(text).includes(ans)
+        : new RegExp('(^|[^A-Za-z])' + escapeRegExp(ans) + '($|[^A-Za-z])', 'i').test(text);
+      const item = (src, x) => {
+        const answer = String(x?.answer || '').trim();
+        if (!answer) fail('thiếu đáp án cho ' + src.term);
+        return { key: src.key, id: src.id, term: src.term, answer, accept: (Array.isArray(x.accept) ? x.accept : []).map(String), vi: String(x.vi || ''), why: String(x.why || '') };
+      };
+      const sentences = (arr, group) => group.map(src => {
+        const x = (Array.isArray(arr) ? arr : []).find(a => a?.key === src.key);
+        const sentence = String(x?.sentence || '').replace(/_{2,}/g, '___');
+        if (sentence.split('___').length !== 2) fail('câu của từ ' + src.term + ' phải có đúng 1 chỗ trống');
+        const it = item(src, x);
+        if (has(sentence.replace('___', ' '), it.answer)) fail('câu làm lộ đáp án ' + it.answer);
+        return { ...it, sentence };
+      });
+      const p1 = sentences(raw?.p1, groups[0]);
+      const p3 = sentences(raw?.p3, groups[2]);
+      let p2 = null;
+      if (groups[1].length) {
+        const text = String(raw?.p2?.text || '');
+        const found = (text.match(/\{\{.*?\}\}/g) || []).map(s => s.slice(2, -2).trim());
+        if (found.length !== groups[1].length || groups[1].some(s => !found.includes(s.key))) fail('bài văn thiếu hoặc thừa chỗ trống');
+        const items = found.map(k => item(groups[1].find(s => s.key === k), (raw.p2.items || []).find(a => a?.key === k)));
+        const plain = text.replace(/\{\{.*?\}\}/g, ' ');
+        items.forEach(it => { if (has(plain, it.answer)) fail('bài văn làm lộ đáp án ' + it.answer); });
+        p2 = { title: String(raw.p2.title || ''), text: text.replace(/\{\{\s*(.*?)\s*\}\}/g, '{{$1}}'), vi: String(raw.p2.vi || ''), items };
+      }
+      return { p1, p2, p3 };
+    }
+
+    async function generateExercise() {
+      const deck = getActiveDeck();
+      const words = exWordsNow();
+      if (!deck || !words.length || exLoading) return;
+      if (words.length > EX_MAX_WORDS) { showToast(`<span>Mỗi đề tối đa ${EX_MAX_WORDS} từ. Bỏ bớt từ rồi tạo lại.</span>`, 'warn', 3500); return; }
+      if (!getProviderKey(geminiCfg.provider)) { openAiSettingsModal(); return; }
+      const key = exContextKey();
+      const source = exSource;
+      const sess = source === 'roadmap' ? roadmapSession : null;
+      const chunk = sess?.ex?.chunk;
+      const counts = exSplit(words.length);
+      const pool = shuffleArray(words).map((w, i) => ({ key: 'k' + (i + 1), id: w.id, term: exCleanTerm(w.term), meaning: w.meaning || '', pos: w.pos || '' }));
+      const groups = [pool.slice(0, counts[0]), pool.slice(counts[0], counts[0] + counts[1]), pool.slice(counts[0] + counts[1])];
+      exLoading = key;
+      exError = { key: '', msg: '' };
+      render();
+      try {
+        const prompt = exBuildPrompt(deck, groups);
+        let parts = null, lastErr = null;
+        for (let attempt = 0; attempt < 3 && !parts; attempt++) {
+          try {
+            const extra = lastErr ? `\n\nLần trước bị lỗi: ${lastErr.message}. Hãy sửa.` : '';
+            parts = exValidate(parseJsonLoose(await callGeminiWithRetry([{ text: prompt + extra }], 8192, 1)), groups);
+          } catch (e) { lastErr = e; }
+        }
+        if (!parts) throw lastErr;
+        const set = { ...parts, ids: words.map(w => w.id), level: deck.level, bank: shuffleArray(groups[1].map(x => x.term)) };
+        // Người dùng đã chuyển sang chỗ khác trong lúc chờ thì không ghi đè
+        if (exContextKey() === key && (source !== 'roadmap' || (roadmapSession === sess && sess.ex.chunk === chunk))) {
+          exApplySet(set, {}, false);
+          exShowPicker = false;
+          if (sess) { sess.ex.set = set; persistRoadmapSession(); } else exSaveCache();
+        }
+      } catch (err) {
+        exError = { key, msg: err?.message || 'Không tạo được đề.' };
+      } finally {
+        exLoading = '';
+        render();
+      }
+    }
+
+    function onExInput(key, val) {
+      exInputs[key] = val;
+      clearTimeout(testInputTimer);
+      testInputTimer = setTimeout(exSource === 'roadmap' ? persistRoadmapSession : exSaveCache, 500);
+    }
+    function pickBankWord(term) {
+      const items = exCurrent?.p2?.items || [];
+      const target = items.find(x => x.key === exActiveBlank) || items[0];
+      if (!target || exGraded) return;
+      onExInput(target.key, term);
+      const next = items.find(x => !(exInputs[x.key] || '').trim());
+      if (next) exActiveBlank = next.key;
+      render();
+    }
+    function exIsRight(it) {
+      const v = normalizeWord(exInputs[it.key]);
+      return !!v && [it.answer, ...it.accept].some(a => normalizeWord(a) === v);
+    }
+    function checkExercise() {
+      if (!exCurrent) return;
+      exAllItems().forEach(it => {
+        const el = document.getElementById('ex-' + it.key);
+        if (el) exInputs[it.key] = el.value.trim();
+      });
+      exGraded = true;
+      const items = exAllItems();
+      if (exSource === 'roadmap' && roadmapSession?.category === 'exercise') { rmRecordExerciseChunk(); persistRoadmapSession(); }
+      else { recordDeckScore(activeDeckId, 'exercise', Math.round(items.filter(exIsRight).length / items.length * 100)); exSaveCache(); }
+      render();
+    }
+    function resetExercise() {
+      exApplySet(exCurrent, {}, false);
+      exSaveCache();
+      render();
+    }
+    function toggleExWord(id) {
+      if (exSelectedIds.includes(id)) {
+        if (exSelectedIds.length > 1) exSelectedIds = exSelectedIds.filter(x => x !== id);
+      } else exSelectedIds.push(id);
+      rebuildExercise();
       render();
     }
     function exSelectAll() {
-      const all = state.words.filter(w => w.deckId === activeDeckId).map(w => w.id);
-      exSelectedIds = all.every(id => exSelectedIds.includes(id)) ? all.slice(0, 3) : all;
-      exMore = { inputs: {}, graded: false };
-      rebuildExercise(true);
+      const all = state.words.filter(w => w.deckId === activeDeckId).map(w => w.id).slice(0, EX_MAX_WORDS);
+      exSelectedIds = all.every(id => exSelectedIds.includes(id)) ? all.slice(0, 1) : all;
+      rebuildExercise();
       render();
     }
 
-    function buildExerciseContent(deck, base, ko, allWords, rm) {
-      let content = '';
-      let rmExHeader = '';
-      let rmExNext = '';
-      const chipWords = allWords.filter((w, i) => i < exChipLimit || exSelectedIds.includes(w.id));
-      if (rm && roadmapSession && roadmapSession.ex) {
-        const chunks = rmExerciseChunks();
-        const ci = roadmapSession.ex.chunk;
-        const cw = chunks[ci] || [];
-        const lastChunk = ci >= chunks.length - 1;
-        rmExHeader = `<button type="button" onclick="closeRoadmapSession()" class="text-sm text-[#a8c7fa] cursor-pointer mb-3">← Quay lại lộ trình</button>
-          <div class="rounded-xl bg-white/[0.035] border border-white/10 p-3 mb-3 text-xs text-[#d3d5d8]"><b>Bài tập · bộ ${ci + 1}/${chunks.length}</b> — từ trong bộ này: ${cw.map(w => `<b class="text-fuchsia-300">${escHtml(w.term)}</b>`).join(', ')}</div>`;
-        const badges = cw.map(w => { const p = roadmapSession.ex.scores[w.id]; return `<span class="inline-flex items-center gap-1.5 text-xs"><b>${escHtml(w.term)}</b> ${p === undefined ? '' : scoreBadge('', p).replace(': ', '')}</span>`; }).join(' ');
-        rmExNext = `<div class="w-full space-y-2.5"><div class="flex flex-wrap gap-2">${badges}</div><button type="button" onclick="rmExerciseOverride()" class="w-full px-3 py-2 rounded-xl border text-xs font-medium cursor-pointer ${(roadmapSession.ex.over || {})[ci] ? 'bg-white/5 border-white/15 text-[#9aa0a6]' : 'bg-emerald-500/15 border-emerald-400/30 text-emerald-200 hover:bg-emerald-500/25'}">${(roadmapSession.ex.over || {})[ci] ? '✅ Đã đánh dấu đúng cả bộ' : '✅ Tôi đã làm đúng cả bộ này'}</button><button type="button" onclick="${lastChunk ? 'finishRoadmapExercise()' : 'rmExerciseNext()'}" class="w-full rounded-xl bg-[#a8c7fa] text-[#062e6f] py-3 font-semibold cursor-pointer">${lastChunk ? `Hoàn thành bài tập ${roadmapSession.ids.length} từ` : 'Bộ tiếp theo →'}</button><div class="text-[11px] text-[#9aa0a6] text-center">Từ 50% trở lên: sang bước kế tiếp · dưới 50%: quay lại Học từ (thêm vào nhiệm vụ Học từ hôm nay)</div></div>`;
+    function exBlank(it, width) {
+      if (!exGraded) {
+        return `<input id="ex-${it.key}" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" value="${escHtml(exInputs[it.key] || '')}" onfocus="exActiveBlank='${it.key}'" oninput="onExInput('${it.key}', this.value)" class="mx-1 px-2.5 py-0.5 rounded-lg bg-black/45 border border-white/25 text-sm ${width} text-center focus:outline-none focus:border-[#a8c7fa]" />`;
       }
-        const [f1, f2, f3] = exCurrent.forms;
-        const clozeFull = fillFullSentence(exCurrent.cloze, [f1]);
-        const openFull = fillFullSentence(exCurrent.open, [f2, f3]);
-        const clozeHtml = renderSentenceWithBlanks(exCurrent.cloze, [{ key: 'q1', expected: f1 }]);
-        const openHtml = renderSentenceWithBlanks(exCurrent.open, [{ key: 'q2a', expected: f2 }, { key: 'q2b', expected: f3 }]);
+      const val = (exInputs[it.key] || '').trim();
+      const good = 'mx-1 px-2.5 py-0.5 rounded-lg bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 font-semibold';
+      if (exIsRight(it)) return `<span class="${good}">✓ ${escHtml(val)}</span>`;
+      return `<span class="mx-1 px-2 py-0.5 rounded-lg bg-red-500/20 text-red-300 line-through">${escHtml(val || '(trống)')}</span><span class="${good}">${escHtml(it.answer)}</span>`;
+    }
+    function exSpeakBtn(text, lang) {
+      return `<button type="button" onclick="speak('${escJs(text)}', '${lang}', ttsPrefs.rateNormal)" class="px-2.5 py-1 rounded-lg bg-[#a8c7fa]/15 text-[#a8c7fa] text-xs cursor-pointer">🔊 Nghe</button>`;
+    }
+    function exSentencePart(title, items, lang) {
+      if (!items.length) return '';
+      return `<div class="glass-card rounded-2xl p-5 space-y-3"><h3 class="font-semibold text-sm text-[#a8c7fa]">${title}</h3>${items.map((it, i) => {
+        const [a, b] = it.sentence.split('___');
+        return `<div class="py-2 border-b border-white/10"><p class="text-[15px] leading-loose">${i + 1}. ${escHtml(a)}${exBlank(it, 'w-36')}${escHtml(b)}</p>
+          ${exGraded ? `<div class="text-xs text-[#9aa0a6] mt-1 space-y-1"><div>${escHtml(it.vi)}</div><div>${escHtml(it.why)}</div>${exSpeakBtn(a + it.answer + b, lang)}</div>` : ''}</div>`;
+      }).join('')}</div>`;
+    }
+    function exPassagePart(title, p2, lang) {
+      if (!p2) return '';
+      const fill = fn => p2.text.split(/(\{\{.*?\}\})/).map(seg => {
+        const it = seg.startsWith('{{') && p2.items.find(x => x.key === seg.slice(2, -2));
+        return fn(seg, it);
+      }).join('');
+      const used = new Set(p2.items.map(it => normalizeWord(exInputs[it.key])));
+      return `<div class="glass-card rounded-2xl p-5 space-y-3">
+        <h3 class="font-semibold text-sm text-[#a8c7fa]">${title}</h3>
+        <div class="rounded-xl bg-white/5 border border-white/10 p-3 space-y-2">
+          <div class="text-xs text-[#9aa0a6]">Từ gợi ý chỉ dành cho phần 2. Chạm vào ô trống rồi chạm vào từ, chia lại dạng từ nếu cần.</div>
+          <div class="flex flex-wrap gap-2">${exBankOrder.map(t => `<button type="button" onclick="pickBankWord('${escJs(t)}')" class="px-3.5 py-1.5 rounded-xl bg-white/10 hover:bg-[#a8c7fa]/25 text-xs font-semibold cursor-pointer ${used.has(normalizeWord(t)) ? 'opacity-40' : ''}">${escHtml(t)}</button>`).join('')}</div>
+        </div>
+        <div class="font-semibold text-[15px]">${escHtml(p2.title)}</div>
+        <p class="text-[15px] leading-loose whitespace-pre-line">${fill((seg, it) => it ? exBlank(it, 'w-32') : escHtml(seg))}</p>
+        ${exGraded ? `<div class="text-xs text-[#9aa0a6] space-y-1"><div>${escHtml(p2.vi)}</div>${p2.items.map(it => `<div><b>${escHtml(it.answer)}</b>: ${escHtml(it.why)}</div>`).join('')}${exSpeakBtn(fill((seg, it) => it ? it.answer : seg), lang)}</div>` : ''}
+      </div>`;
+    }
 
-        content = `
-          ${rm ? rmExHeader : renderAdaptBanner(deck)}
-          <div class="space-y-4">
-            ${rm ? '' : `<div class="glass-card rounded-2xl p-4 space-y-2.5">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <div class="text-xs font-semibold text-[#a8c7fa]">Chọn từ bạn muốn luyện tập (${escHtml(deck.level)} • ${escHtml(getStyleShortLabel(base, deck.style))}):</div>
-                <div class="flex items-center gap-1.5">
-                  ${allWords.length ? `<button type="button" onclick="exSelectAll()" class="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-emerald-300 cursor-pointer">${allWords.every(w => exSelectedIds.includes(w.id)) ? 'Bỏ chọn tất cả' : '✅ Chọn tất cả'}</button>` : ''}
-                  <button type="button" onclick="exShowHint=!exShowHint; render()" class="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-[#d3d5d8] cursor-pointer">${exShowHint ? 'Ẩn dịch gợi ý' : 'Hiện dịch gợi ý'}</button>
-                  <button type="button" onclick="nextExerciseVariant()" class="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-[#a8c7fa] cursor-pointer">🔀 Đổi đề</button>
-                </div>
-              </div>
-              <div class="flex flex-wrap gap-1.5">
-                ${allWords.length
-                  ? chipWords.map(w => `
-                      <button type="button" onclick="toggleExWord('${escJs(w.id)}')" class="px-3 py-1 rounded-full text-xs border transition cursor-pointer ${exSelectedIds.includes(w.id) ? 'bg-[#a8c7fa]/20 border-[#a8c7fa] text-[#a8c7fa] font-medium' : 'bg-white/5 border-white/10 text-[#9aa0a6] hover:text-white'}">
-                        ${escHtml(w.term)}
-                      </button>
-                    `).join('') + (allWords.length > chipWords.length ? `<button type="button" onclick="exChipLimit += 100; render()" class="px-3 py-1 rounded-full text-xs border border-white/15 text-[#a8c7fa] cursor-pointer">+${allWords.length - chipWords.length} từ nữa</button>` : '')
-                  : `<span class="text-xs text-[#9aa0a6]">Bộ chưa có từ — đang dùng mẫu ${ko ? 'tiếng Hàn' : 'tiếng Anh'} theo đúng trình độ ${escHtml(deck.level)}.</span>`}
-              </div>
-              ${allWords.length === 1 && ko ? `
-                <div class="text-[11.5px] text-emerald-300/90">Bộ hiện có 1 từ nên bài tập tự dùng các <b>dạng chia tiếng Hàn thực tế</b> của chính từ đó (không còn lọt từ tiếng Anh).</div>
-              ` : ''}
-            </div>`}
+    function buildExerciseContent(deck, base, ko, allWords, rm) {
+      const key = exContextKey();
+      const busy = exLoading === key;
+      const n = exWordsNow().length;
+      const [c1, c2, c3] = exSplit(n);
+      const set = exCurrent && exCurrent.p1 ? exCurrent : null;
+      const chunks = rm && roadmapSession?.ex ? rmExerciseChunks() : null;
+      const ci = chunks ? roadmapSession.ex.chunk : 0;
+      const showChips = !set || exShowPicker;
+      const chipWords = allWords.filter((w, i) => i < exChipLimit || exSelectedIds.includes(w.id));
+      const chip = 'px-3 py-1 rounded-full text-xs border cursor-pointer';
+      const small = 'px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] cursor-pointer';
+      const primary = 'px-5 py-2.5 rounded-xl bg-[#a8c7fa] text-[#062e6f] text-sm font-semibold cursor-pointer disabled:opacity-50';
 
-            <div class="glass-card rounded-2xl p-4 space-y-2">
-              <div class="text-xs text-[#9aa0a6]">Hộp từ gợi ý (bấm vào từ để điền vào ô đang chọn):</div>
-              <div class="flex flex-wrap gap-2">
-                ${exBankOrder.map(term => `
-                  <button type="button" onclick="pickBankWord('${escJs(term)}')" class="px-3.5 py-1.5 rounded-xl bg-white/10 hover:bg-[#a8c7fa]/25 hover:text-[#a8c7fa] text-xs font-semibold transition cursor-pointer">${escHtml(term)}</button>
-                `).join('')}
+      const header = chunks
+        ? `<button type="button" onclick="closeRoadmapSession()" class="text-sm text-[#a8c7fa] cursor-pointer">← Quay lại lộ trình</button>
+           <div class="rounded-xl bg-white/5 border border-white/10 p-3 text-xs"><b>Bài tập · bộ ${ci + 1}/${chunks.length}</b> · ${n} từ, chia ${c1} + ${c2} + ${c3}</div>`
+        : `${renderAdaptBanner(deck)}<div class="glass-card rounded-2xl p-4 space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="text-xs font-semibold text-[#a8c7fa]">${n} từ đã chọn: phần 1 ${c1} từ, phần 2 ${c2} từ, phần 3 ${c3} từ (${escHtml(deck.level)})</div>
+              <div class="flex gap-1.5">
+                ${set ? `<button type="button" onclick="exShowPicker=!exShowPicker; render()" class="${small}">${exShowPicker ? 'Ẩn danh sách từ' : 'Đổi từ'}</button>` : ''}
+                ${showChips && allWords.length ? `<button type="button" onclick="exSelectAll()" class="${small}">Chọn / bỏ tất cả</button>` : ''}
               </div>
             </div>
+            ${showChips ? `<div class="flex flex-wrap gap-1.5">${allWords.length
+              ? chipWords.map(w => `<button type="button" onclick="toggleExWord('${escJs(w.id)}')" class="${chip} ${exSelectedIds.includes(w.id) ? 'bg-[#a8c7fa]/20 border-[#a8c7fa] text-[#a8c7fa]' : 'bg-white/5 border-white/10 text-[#9aa0a6]'}">${escHtml(w.term)}</button>`).join('') + (allWords.length > chipWords.length ? `<button type="button" onclick="exChipLimit += 100; render()" class="${chip} border-white/15 text-[#a8c7fa]">+${allWords.length - chipWords.length} từ nữa</button>` : '')
+              : '<span class="text-xs text-[#9aa0a6]">Bộ này chưa có từ. Thêm từ trước rồi quay lại.</span>'}</div>` : ''}
+          </div>`;
 
-            <div class="glass-card rounded-2xl p-5 space-y-3">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <h3 class="font-semibold text-sm text-[#a8c7fa]">Phần 1: Cloze Test (Câu ngắn)</h3>
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <button type="button" onclick="speak('${escJs(clozeFull)}', '${base}', ttsPrefs.rateNormal)" class="px-2.5 py-1 rounded-lg bg-[#a8c7fa]/15 text-[#a8c7fa] hover:bg-[#a8c7fa]/25 text-xs cursor-pointer">🔊 Nghe câu</button>
-                  <button type="button" onclick="speak('${escJs(clozeFull)}', '${base}', ttsPrefs.rateSlow)" class="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 text-xs cursor-pointer">🐢 Chậm</button>
-                  <button type="button" onclick="translateExercisePart('cloze')" class="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-200 border border-amber-400/30 hover:bg-amber-500/25 text-xs font-medium cursor-pointer">🌐 Dịch câu</button>
-                </div>
-              </div>
-              <p class="text-[15px] leading-loose">${clozeHtml}</p>
-              ${exTransState.cloze.open ? `
-                <div class="ex-trans-box">
-                  ${exTransState.cloze.loading
-                    ? '<span class="text-[#a8c7fa]">⏳ Đang dịch câu...</span>'
-                    : `<div><b class="text-amber-300">🌐 Dịch:</b> ${escHtml(exTransState.cloze.text || '')}</div>${exTransState.cloze.error ? `<div class="text-[11px] text-red-300 mt-1">Lỗi AI: ${escHtml(exTransState.cloze.error)}</div>` : ''}`
-                  }
-                </div>
-              ` : ''}
-              ${(exShowHint || exGraded) && exCurrent.clozeVi ? `<div class="text-xs text-[#9aa0a6] italic">💡 ${escHtml(exCurrent.clozeVi)}</div>` : ''}
-            </div>
+      const error = exError.key === key ? `<div class="rounded-xl bg-red-500/10 border border-red-400/30 p-3 text-xs text-red-200">${escHtml(exError.msg)} Bấm tạo lại, hoặc đổi model ở nút ✨ AI.</div>` : '';
+      const hasKey = !!getProviderKey(geminiCfg.provider);
+      const genBtn = `<button type="button" onclick="generateExercise()" ${busy || !n ? 'disabled' : ''} class="${primary}">${busy ? 'Đang tạo đề…' : !hasKey ? 'Gắn API key để tạo đề' : set ? 'Tạo đề mới' : 'Tạo đề bằng AI'}</button>`;
 
-            <div class="glass-card rounded-2xl p-5 space-y-4">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <h3 class="font-semibold text-sm text-[#a8c7fa]">Phần 2: Open Test (Đoạn văn ngắn)</h3>
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <button type="button" onclick="speak('${escJs(openFull)}', '${base}', ttsPrefs.rateNormal)" class="px-2.5 py-1 rounded-lg bg-[#a8c7fa]/15 text-[#a8c7fa] hover:bg-[#a8c7fa]/25 text-xs cursor-pointer">🔊 Nghe đoạn</button>
-                  <button type="button" onclick="speak('${escJs(openFull)}', '${base}', ttsPrefs.rateSlow)" class="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 text-xs cursor-pointer">🐢 Chậm</button>
-                  <button type="button" onclick="translateExercisePart('open')" class="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-200 border border-amber-400/30 hover:bg-amber-500/25 text-xs font-medium cursor-pointer">🌐 Dịch đoạn</button>
-                </div>
-              </div>
-              <p class="text-[15px] leading-loose">${openHtml}</p>
-              ${exTransState.open.open ? `
-                <div class="ex-trans-box">
-                  ${exTransState.open.loading
-                    ? '<span class="text-[#a8c7fa]">⏳ Đang dịch đoạn...</span>'
-                    : `<div><b class="text-amber-300">🌐 Dịch:</b> ${escHtml(exTransState.open.text || '')}</div>${exTransState.open.error ? `<div class="text-[11px] text-red-300 mt-1">Lỗi AI: ${escHtml(exTransState.open.error)}</div>` : ''}`
-                  }
-                </div>
-              ` : ''}
-              ${(exShowHint || exGraded) && exCurrent.openVi ? `<div class="text-xs text-[#9aa0a6] italic">💡 ${escHtml(exCurrent.openVi)}</div>` : ''}
-              ${exGraded && exCurrent.note ? `<div class="p-3 rounded-xl bg-white/5 border-l-2 border-[#a8c7fa] text-xs text-[#d3d5d8]"><b>Giải thích ngữ pháp:</b> ${escHtml(exCurrent.note)}</div>` : ''}
-              <div class="flex gap-2.5 pt-1">
-                ${!exGraded
-                  ? `<button type="button" onclick="checkExercise()" class="px-5 py-2.5 rounded-xl bg-[#a8c7fa] text-[#062e6f] text-sm font-semibold hover:opacity-90 cursor-pointer">Kiểm tra đáp án</button>`
-                  : (rm ? rmExNext : `<button type="button" onclick="resetExercise()" class="px-5 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-sm font-medium cursor-pointer">🔄 Làm lại</button>`)
-                }
-              </div>
-            </div>
-            ${rm ? '' : renderExMore(allWords.filter(w => exSelectedIds.includes(w.id)), ko)}
-          </div>
-        `;
-      
-      return content;
+      let body = '';
+      if (set) {
+        const items = exAllItems(set);
+        body = exSentencePart('Phần 1: Câu ngắn (dễ, không gợi ý)', set.p1, base)
+          + exPassagePart('Phần 2: Bài văn (có từ gợi ý)', set.p2, base)
+          + exSentencePart('Phần 3: Tình huống (khó nhất, không gợi ý)', set.p3, base)
+          + (exGraded ? `<div class="text-sm font-semibold">Đúng ${items.filter(exIsRight).length}/${items.length}</div>` : '');
+      }
+
+      let actions = '';
+      if (set && !exGraded) actions = `<button type="button" onclick="checkExercise()" class="${primary}">Kiểm tra đáp án</button>`;
+      else if (set && !chunks) actions = `<button type="button" onclick="resetExercise()" class="px-5 py-2.5 rounded-xl bg-white/10 text-sm cursor-pointer">Làm lại</button>`;
+      let next = '';
+      if (set && exGraded && chunks) {
+        const over = (roadmapSession.ex.over || {})[ci];
+        const last = ci >= chunks.length - 1;
+        next = `<button type="button" onclick="rmExerciseOverride()" class="w-full px-3 py-2 rounded-xl border border-emerald-400/30 bg-emerald-500/15 text-emerald-200 text-xs cursor-pointer">${over ? '✅ Đã đánh dấu đúng cả bộ' : '✅ Tôi đã làm đúng cả bộ này'}</button>
+          <button type="button" onclick="${last ? 'finishRoadmapExercise()' : 'rmExerciseNext()'}" class="w-full rounded-xl bg-[#a8c7fa] text-[#062e6f] py-3 font-semibold cursor-pointer">${last ? `Hoàn thành bài tập ${roadmapSession.ids.length} từ` : 'Bộ tiếp theo →'}</button>`;
+      }
+      const showGen = !set || !chunks;
+      return `<div class="space-y-4">${header}${error}${set ? body : ''}<div class="flex flex-wrap gap-2.5">${actions}${showGen ? genBtn : ''}</div>${next}</div>`;
     }
 
     function buildTestContent(deck, ko, rm) {
@@ -6011,16 +6167,15 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       
       return content;
     }
-    // ---------- Lần 3: Bài tập trong lộ trình (dùng lại giao diện tab Bài tập, mỗi bộ 3 từ) ----------
-    function onExInput(key, val) {
-      exInputs[key] = val;
-      if (exSource === 'roadmap') { clearTimeout(testInputTimer); testInputTimer = setTimeout(persistRoadmapSession, 500); }
+    // ---------- Lần 3: Bài tập trong lộ trình (dùng lại giao diện tab Bài tập) ----------
+    function rmChunkCount(n) {
+      const c = Math.ceil(n / EX_SET_SIZE);
+      return c > 1 && n % EX_SET_SIZE > 0 && n % EX_SET_SIZE < 3 ? c - 1 : c;
     }
     function rmExerciseChunks() {
       const words = roadmapWordsOf(roadmapSession);
-      const out = [];
-      for (let i = 0; i < words.length; i += 3) out.push(words.slice(i, i + 3));
-      return out;
+      const count = rmChunkCount(words.length);
+      return Array.from({ length: count }, (_, i) => words.slice(i * EX_SET_SIZE, i === count - 1 ? words.length : (i + 1) * EX_SET_SIZE));
     }
     function initRoadmapExercise() {
       const sess = roadmapSession;
@@ -6029,26 +6184,14 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       if (!chunks.length) return;
       sess.ex.chunk = Math.max(0, Math.min(sess.ex.chunk, chunks.length - 1));
       exSelectedIds = chunks[sess.ex.chunk].map(w => w.id);
-      exVariant = 0;
-      rebuildExercise(true);
       exSource = 'roadmap';
-      exTransState = { cloze: { loading: false, text: '', error: '', open: false }, open: { loading: false, text: '', error: '', open: false } };
-      if (sess.ex.inputs) exInputs = { q1: '', q2a: '', q2b: '', ...sess.ex.inputs };
-      if (sess.ex.graded) exGraded = true;
+      const set = sess.ex.set;
+      const ok = set && [...set.ids].sort().join() === [...exSelectedIds].sort().join();
+      exApplySet(ok ? set : null, ok ? sess.ex.inputs : null, ok && sess.ex.graded);
     }
     function rmRecordExerciseChunk() {
       const sess = roadmapSession;
-      const chunk = rmExerciseChunks()[sess.ex.chunk] || [];
-      const per = {};
-      ['q1', 'q2a', 'q2b'].forEach((k, i) => {
-        const exp = exCurrent.forms[i];
-        const hit = chunk.find(w => normalizeWord(w.term) === normalizeWord(exp)) || chunk[0];
-        if (!hit) return;
-        per[hit.id] = per[hit.id] || { right: 0, total: 0 };
-        per[hit.id].total++;
-        if (normalizeWord(exInputs[k]) === normalizeWord(exp)) per[hit.id].right++;
-      });
-      Object.keys(per).forEach(id => { sess.ex.scores[id] = Math.round(per[id].right / per[id].total * 100); });
+      exAllItems().forEach(it => { sess.ex.scores[it.id] = exIsRight(it) ? 100 : 0; });
       sess.ex.done[sess.ex.chunk] = true;
     }
     function rmExerciseOverride() {
@@ -6066,6 +6209,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       if (!sess || !sess.ex || !exGraded) return;
       sess.ex.chunk++;
       sess.ex.inputs = null;
+      sess.ex.set = null;
       sess.ex.graded = false;
       initRoadmapExercise();
       persistRoadmapSession();
@@ -7150,293 +7294,6 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       return `${c.rule ? `<div class="text-amber-300 font-semibold my-1">⚠️ ${escHtml(c.rule)}</div>` : ''}<div class="grid grid-cols-2 gap-x-3 gap-y-0.5 mt-1">${c.list.map(([k, v]) => `<div><span class="opacity-60 text-[11px]">${escHtml(k)}</span> <b>${escHtml(v)}</b></div>`).join('')}</div>${saved}`;
     }
 
-    function buildKoreanConjugationTriplet(term, levelIdx, style) {
-      const t = String(term || '').trim();
-      const formal = style === 'formal';
-      if (t === '꾸준하다') {
-        if (levelIdx === 0) return {
-          forms: ['꾸준해요', '꾸준히', '꾸준한'],
-          cloze: '저는 매일 아침 운동을 해요. 제 습관은 아주 ___ .',
-          clozeVi: 'Tôi tập thể dục mỗi sáng. Thói quen của tôi rất đều đặn.',
-          open: '한국어를 배우는 것은 조금 어려워요. 하지만 매일 ___ 공부하면 실력이 좋아져요. ___ 연습이 제일 중요해요.',
-          openVi: 'Học tiếng Hàn hơi khó một chút. Nhưng nếu học đều đặn mỗi ngày thì năng lực sẽ tốt lên. Việc luyện tập đều đặn là quan trọng nhất.',
-          note: '꾸준해요 (kết thúc câu 해요체) • 꾸준히 (phó từ bổ nghĩa động từ 공부하다) • 꾸준한 (định ngữ đứng trước danh từ 연습).'
-        };
-        if (levelIdx === 1) return {
-          forms: ['꾸준한', '꾸준히', '꾸준합니다'],
-          cloze: '민수 씨는 비가 와도 매일 달리기를 해서 정말 ___ 사람이에요.',
-          clozeVi: 'Minsu dù trời mưa vẫn chạy bộ mỗi ngày nên thật sự là người kiên trì.',
-          open: '외국어 실력은 하루아침에 늘지 않아요. 매일 20분씩 ___ 단어를 외우면 몇 달 뒤에 큰 변화가 생겨요. 무엇보다 끝까지 해내는 태도가 ___ .',
-          openVi: 'Năng lực ngoại ngữ không tăng trong một sớm một chiều. Học từ vựng đều đặn 20 phút mỗi ngày thì sau vài tháng sẽ thấy thay đổi lớn. Quan trọng nhất là thái độ bền bỉ tới cùng.',
-          note: '꾸준한 (định ngữ bổ nghĩa 사람) • 꾸준히 (phó từ bổ nghĩa 외우다) • 꾸준합니다 (đuôi trang trọng -ㅂ니다).'
-        };
-        if (levelIdx === 2) return {
-          forms: ['꾸준히', '꾸준한', '꾸준합니다'],
-          cloze: '목표를 이루기 위해서는 한 번에 많이 하기보다 ___ 노력하는 것이 중요합니다.',
-          clozeVi: 'Để đạt mục tiêu, việc nỗ lực đều đặn quan trọng hơn làm nhiều trong một lần.',
-          open: '처음에는 의욕이 넘치지만 시간이 지나면 지치기 쉽습니다. 그럴수록 작은 목표를 세우고 ___ 페이스를 유지해야 합니다. 결국 기본을 지키는 태도가 오래 ___ .',
-          openVi: 'Ban đầu đầy hào hứng nhưng lâu dần dễ mệt mỏi. Càng vậy càng nên đặt mục tiêu nhỏ và giữ nhịp đều đặn. Cuối cùng thái độ giữ vững nền tảng mới bền lâu.',
-          note: '꾸준히 + động từ (노력하다) • 꾸준한 + danh từ (페이스) • 꾸준합니다 (vị ngữ kết câu).'
-        };
-        if (levelIdx === 3) return {
-          forms: ['꾸준한', '꾸준히', '꾸준합니다'],
-          cloze: '장기 프로젝트에서는 단기적인 성과보다 ___ 실행력이 더 높이 평가됩니다.',
-          clozeVi: 'Trong dự án dài hạn, năng lực thực thi bền bỉ được đánh giá cao hơn thành quả ngắn hạn.',
-          open: '자기 계발은 단거리 달리기가 아니라 마라톤과 같습니다. 일정한 리듬으로 ___ 역량을 쌓아 갈 때 경쟁력이 생깁니다. 그래서 전문가일수록 기본에 ___ .',
-          openVi: 'Phát triển bản thân giống marathon chứ không phải chạy nước rút. Khi tích lũy năng lực đều đặn theo nhịp ổn định, sức cạnh tranh sẽ xuất hiện.',
-          note: '꾸준한 (실행력) • 꾸준히 (역량을 쌓아 가다) • 꾸준합니다 (vị ngữ).'
-        };
-        return {
-          forms: ['꾸준한', '꾸준히', '꾸준함'],
-          cloze: '어떠한 분야에서도 탁월한 성취를 거두기 위해서는 흔들림 없이 ___ 탐구 자세가 필수적이다.',
-          clozeVi: 'Để đạt thành tựu xuất sắc ở bất kỳ lĩnh vực nào, thái độ tìm tòi bền bỉ không lung lay là thiết yếu.',
-          open: '단기적 유행에 편승하기보다 본질적인 가치를 ___ 축적하는 조직이 위기 상황에서도 생존력을 확보한다. 결국 신뢰라는 자산은 오랜 기간 ___ 을 증명해 온 사람에게 주어집니다.',
-          openVi: 'Tổ chức tích lũy giá trị cốt lõi đều đặn thay vì chạy theo trào lưu ngắn hạn mới giữ được sức sống khi khủng hoảng. Tài sản niềm tin được trao cho người chứng minh sự bền bỉ lâu dài.',
-          note: '꾸준한 (định ngữ) • 꾸준히 (phó từ) • 꾸준함 (danh từ hóa bằng -ㅁ, đóng vai trò tân ngữ với 을).'
-        };
-      }
-
-      // Generic Korean single-word conjugation generator (for any user-added Korean word!)
-      if (t.endsWith('하다')) {
-        const stem = t.slice(0, -2);
-        const f1 = formal ? `${stem}합니다` : `${stem}해요`;
-        const f2 = `${stem}하는`;
-        const f3 = `${stem}하게`;
-        if (levelIdx <= 1) return {
-          forms: [f1, f2, f3],
-          cloze: `저는 매일 시간을 내서 ${formal ? '열심히' : '조금씩'} ___ .`,
-          clozeVi: `Luyện chia động/tính từ "${t}" ở đuôi câu ${formal ? '합니다체' : '해요체'}.`,
-          open: `오늘도 ___ 하루를 보내고 싶어요. 이렇게 ___ 습관을 만들면 실력이 더 빨리 좋아져요.`,
-          openVi: `Điền dạng định ngữ (-는) và phó từ (-게) của "${t}".`,
-          note: `${f1} (kết câu) • ${f2} (định ngữ đứng trước danh từ) • ${f3} (phó từ -게 bổ nghĩa cho động từ sau).`
-        };
-        return {
-          forms: [f2, f3, f1],
-          cloze: `장기적인 목표를 달성하려면 무엇보다 ___ 태도가 중요합니다.`,
-          clozeVi: `Luyện dùng định ngữ "${f2}" của "${t}" trong câu trung/cao cấp.`,
-          open: `문제를 해결할 때는 성급하게 행동하기보다 차분하고 ___ 접근해야 합니다. 이러한 원칙을 지키면 결과도 훨씬 ___ .`,
-          openVi: `Phân biệt dạng phó từ (-게) và kết câu của "${t}".`,
-          note: `${f2} (bổ nghĩa danh từ) • ${f3} (phó từ) • ${f1} (kết câu).`
-        };
-      }
-
-      // Fallback for non-하다 Korean words (nouns, other verbs/adjectives)
-      return {
-        forms: [t, t, t],
-        cloze: formal ? `오늘 수업에서 "${t}" 표현을 배웠습니다.` : `오늘 수업에서 "${t}" 단어를 배웠어요.`,
-        clozeVi: `Đặt từ "${t}" vào ngữ cảnh câu ${formal ? 'trang trọng' : 'thân mật'}.`,
-        open: formal
-          ? `문맥에 맞게 ___ 을(를) 사용하는 것이 중요합니다. 매일 ___ 을(를) 소리 내어 연습해 보십시오.`
-          : `대화할 때 ___ 표현을 자연스럽게 써 보세요. 매일 ___ 을(를) 기억하면 금방 익숙해져요.`,
-        openVi: `Luyện nhớ mặt chữ và cách phát âm của "${t}" (thêm thêm từ để bài tập trộn đa từ!).`,
-        note: `Bộ từ hiện chỉ có 1 từ "${t}" — thêm 2+ từ tiếng Hàn nữa để app tự tạo bài tập trộn nhiều từ.`
-      };
-    }
-
-    function buildExerciseData(deck, selectedWords, variant = 0) {
-      const base = langBase(deck?.lang);
-      const lvlIdx = getLevelIndex(base, deck?.level);
-      const style = deck?.style || (isKorean(base) ? 'casual' : 'daily');
-      const formal = style === 'formal';
-
-      // No English leaks in Korean decks, ever!
-      if (isKorean(base)) {
-        const koOnly = selectedWords.filter(w => HANGUL_RE.test(w.term));
-        const koWords = koOnly.length ? koOnly : selectedWords;
-        if (koWords.length === 0) {
-          // Deck completely empty — use safe Korean TOPIK sample (never English!)
-          return {
-            lang: 'ko-KR',
-            ...buildKoreanConjugationTriplet('꾸준하다', lvlIdx, style),
-            isSampleFallback: true
-          };
-        }
-        if (koWords.length === 1) {
-          const trip = buildKoreanConjugationTriplet(koWords[0].term, lvlIdx, style);
-          return {
-            lang: 'ko-KR',
-            ...trip,
-            isSampleFallback: false
-          };
-        }
-        const w1 = koWords[variant % koWords.length].term;
-        const w2 = koWords[(variant + 1) % koWords.length].term;
-        const w3 = koWords[(variant + 2) % koWords.length].term;
-        if (lvlIdx <= 1) {
-          return {
-            lang: 'ko-KR',
-            forms: [w1, w2, w3],
-            cloze: formal ? `저는 매일 한국어를 공부할 때 " ___ " 단어를 씁니다.` : `저는 매일 한국어를 공부할 때 " ___ " 단어를 써요.`,
-            clozeVi: `Điền từ "${w1}" vào câu ngắn mức ${deck.level}.`,
-            open: formal
-              ? `오늘 새로 배운 표현은 " ___ " 그리고 " ___ " 입니다. 매일 복습하면 오래 기억합니다.`
-              : `오늘 새로 배운 표현은 " ___ " 그리고 " ___ " 예요. 매일 복습하면 금방 외워져요.`,
-            openVi: `Chọn đúng 2 từ mới (${w2}, ${w3}) vào chỗ trống.`,
-            note: `Đã trộn ${koWords.length} từ trong bộ ${deck.name} (${deck.level}). Bấm "Đổi đề" để xoay vòng thứ tự từ.`,
-            isSampleFallback: false
-          };
-        }
-        return {
-          lang: 'ko-KR',
-          forms: [w1, w2, w3],
-          cloze: formal ? `핵심 메시지를 전달하려면 " ___ " 표현을 정확히 활용해야 합니다.` : `자연스러운 한국어 회화를 하려면 " ___ " 표현을 잘 써야 해요.`,
-          clozeVi: `Điền từ "${w1}" theo ngữ cảnh ${deck.level}.`,
-          open: formal
-            ? `실제 보고서나 대화에서는 " ___ " 와(과) " ___ " 같은 어휘를 문맥에 맞게 결합합니다.`
-            : `대화 흐름에 맞춰 " ___ " 하고 " ___ " 표현을 같이 연습해 보세요.`,
-          openVi: `Điền ${w2} và ${w3} đúng thứ tự gợi ý.`,
-          note: `Áp dụng cho cấp độ ${deck.level} • phong cách ${getStyleShortLabel(base, style)}.`,
-          isSampleFallback: false
-        };
-      }
-
-      // English decks (A1–C2)
-      const fallbackEn = ['resilient', 'streamline', 'collaborate'];
-      const words = selectedWords.length ? selectedWords : fallbackEn.map(t => ({ term: t }));
-      const w1 = words[variant % words.length]?.term || fallbackEn[0];
-      const w2 = words[(variant + 1) % words.length]?.term || (words[0]?.term === w1 ? fallbackEn[1] : words[0].term);
-      const w3 = words[(variant + 2) % words.length]?.term || fallbackEn[2];
-
-      const isKnownTriplet = [w1, w2, w3].every(x => ['resilient', 'streamline', 'collaborate', 'pragmatic', 'mitigate'].includes(x.toLowerCase()));
-      if (isKnownTriplet && style === 'work') {
-        if (lvlIdx <= 1) {
-          return {
-            lang: 'en-US',
-            forms: [w1, w2, w3],
-            cloze: 'Even on hard days, our team stays ___ .',
-            clozeVi: `Câu ngắn mức ${deck?.level || 'A2'}.`,
-            open: 'Every week we try to ___ our work and ___ with each other.',
-            openVi: 'Đoạn ngắn công việc đơn giản.',
-            note: `Cấp độ ${deck?.level || 'A2'}: câu ngắn gọn, từ nối cơ bản.`,
-            isSampleFallback: false
-          };
-        }
-        return {
-          lang: 'en-US',
-          forms: [w1, w2, w3],
-          cloze: 'Even after facing tough challenges, the team remained ___ and finished the project on time.',
-          clozeVi: 'Dù gặp thử thách khó khăn, đội ngũ vẫn giữ vững tinh thần và hoàn thành dự án đúng hạn.',
-          open: 'To work effectively, modern teams should ___ their daily workflow and actively ___ across departments.',
-          openVi: 'Để làm việc hiệu quả, các đội hiện đại cần tinh giản quy trình hàng ngày và chủ động phối hợp liên phòng ban.',
-          note: `Cấp độ ${deck?.level || 'B2'} (${getStyleShortLabel('en-US', style)}): kết hợp cấu trúc nhượng bộ & collocation công sở.`,
-          isSampleFallback: false
-        };
-      }
-
-      if (lvlIdx <= 1) {
-        return {
-          lang: 'en-US',
-          forms: [w1, w2, w3],
-          cloze: `I practice the word ___ in a short sentence today.`,
-          clozeVi: `Điền từ "${w1}" vào câu đơn.`,
-          open: `First, write down ___ in your notebook. Then try to use ___ when you speak.`,
-          openVi: `Điền "${w2}" và "${w3}" vào chỗ trống.`,
-          note: `Cấp độ ${deck?.level || 'A2'}: câu ngắn đời sống dễ nhớ.`,
-          isSampleFallback: false
-        };
-      }
-      return {
-        lang: 'en-US',
-        forms: [w1, w2, w3],
-        cloze: `Understanding how to apply ___ in real context makes your message much clearer.`,
-        clozeVi: `Điền "${w1}" vào ngữ cảnh thực tế.`,
-        open: `When summarizing your ideas, combine ___ with clear examples and don't hesitate to revisit ___ during review sessions.`,
-        openVi: `Điền "${w2}" và "${w3}" vào đoạn ngắn.`,
-        note: `Cấp độ ${deck?.level || 'B2'} • phong cách ${getStyleShortLabel('en-US', style)}.`,
-        isSampleFallback: false
-      };
-    }
-
-    function rebuildExercise(resetVariant = false) {
-      const deck = getActiveDeck();
-      if (!deck) return;
-      exSource = 'bank';
-      if (resetVariant) exVariant = 0;
-      const allWords = state.words.filter(w => w.deckId === deck.id);
-      if (!exSelectedIds.length && allWords.length) {
-        exSelectedIds = allWords.slice(0, 3).map(w => w.id);
-      }
-      const selectedWords = allWords.filter(w => exSelectedIds.includes(w.id));
-      exCurrent = buildExerciseData(deck, selectedWords, exVariant);
-      const uniqueBank = [...new Set(exCurrent.forms)];
-      exBankOrder = shuffleArray(uniqueBank);
-      exGraded = false;
-      exInputs = { q1: '', q2a: '', q2b: '' };
-      exActiveBlank = 'q1';
-      exShowHint = deck.length === 'short';
-    }
-    function nextExerciseVariant() {
-      exVariant++;
-      rebuildExercise(false);
-      render();
-    }
-    function toggleExWord(id) {
-      if (exSelectedIds.includes(id)) {
-        if (exSelectedIds.length > 1) exSelectedIds = exSelectedIds.filter(x => x !== id);
-      } else {
-        exSelectedIds.push(id);
-      }
-      rebuildExercise(true);
-      render();
-    }
-    function pickBankWord(term) {
-      exInputs[exActiveBlank] = term;
-      if (exActiveBlank === 'q1') exActiveBlank = 'q2a';
-      else if (exActiveBlank === 'q2a') exActiveBlank = 'q2b';
-      render();
-    }
-    function checkExercise() {
-      if (!exCurrent) return;
-      ['q1', 'q2a', 'q2b'].forEach(k => {
-        const el = document.getElementById('ex-' + k);
-        if (el) exInputs[k] = el.value.trim();
-      });
-      exGraded = true;
-      const expected = exCurrent.forms;
-      const keys = ['q1', 'q2a', 'q2b'];
-      let right = 0;
-      keys.forEach((k, i) => {
-        if (normalizeWord(exInputs[k]) === normalizeWord(expected[i])) right++;
-      });
-      if (exSource === 'roadmap' && roadmapSession && roadmapSession.category === 'exercise') { rmRecordExerciseChunk(); persistRoadmapSession(); }
-      else recordDeckScore(activeDeckId, 'exercise', Math.round((right / 3) * 100));
-      render();
-    }
-    function resetExercise() {
-      exGraded = false;
-      exInputs = { q1: '', q2a: '', q2b: '' };
-      exActiveBlank = 'q1';
-      exBankOrder = shuffleArray([...new Set(exCurrent?.forms || [])]);
-      render();
-    }
-    function renderInlineBlank(key, expected) {
-      if (!exGraded) {
-        const activeRing = exActiveBlank === key ? 'border-[#a8c7fa] ring-1 ring-[#a8c7fa]' : 'border-white/25';
-        return `<input id="ex-${key}" type="text" value="${escHtml(exInputs[key] || '')}" onfocus="exActiveBlank='${key}'" oninput="onExInput('${key}', this.value)" placeholder="điền từ..." class="mx-1 px-2.5 py-0.5 rounded-lg bg-black/45 border ${activeRing} text-sm w-32 sm:w-36 text-center focus:outline-none" />`;
-      }
-      const userVal = (exInputs[key] || '').trim();
-      const isRight = normalizeWord(userVal) === normalizeWord(expected);
-      if (isRight) {
-        return `<span class="mx-1 px-2.5 py-0.5 rounded-lg bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 font-semibold">✓ ${escHtml(expected)}</span>`;
-      }
-      return `<span class="mx-1 inline-flex items-center gap-1.5 align-baseline">
-        <span class="px-2 py-0.5 rounded-lg bg-red-500/20 text-red-300 line-through">${escHtml(userVal || '(trống)')}</span>
-        <span class="px-2 py-0.5 rounded-lg bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 font-semibold">${escHtml(expected)}</span>
-      </span>`;
-    }
-    function renderSentenceWithBlanks(template, blankSpecs) {
-      let out = escHtml(template);
-      blankSpecs.forEach(spec => {
-        out = out.replace('___', renderInlineBlank(spec.key, spec.expected));
-      });
-      return out;
-    }
-    function fillFullSentence(template, values) {
-      let out = template;
-      values.forEach(v => { out = out.replace('___', v); });
-      return out;
-    }
-
     // ================= SPEAKING TAB (100% tách ngôn ngữ + sửa regex Hangul!) =================
     function initSpeakingSession() {
       const deck = getActiveDeck();
@@ -7754,58 +7611,6 @@ Trả về ĐÚNG 1 object JSON (không markdown):
       } finally {
         clearTimeout(timer);
       }
-    }
-
-    async function translateExercisePart(partKey) {
-      if (!exCurrent) return;
-      const deck = getActiveDeck();
-      if (!deck) return;
-      const cur = exTransState[partKey] || { loading: false, text: '', error: '', open: false };
-      if (cur.text && !cur.error) {
-        exTransState[partKey] = { ...cur, open: !cur.open };
-        render();
-        return;
-      }
-      const [f1, f2, f3] = exCurrent.forms || [];
-      const rawSentence = partKey === 'cloze'
-        ? fillFullSentence(exCurrent.cloze, [f1])
-        : fillFullSentence(exCurrent.open, [f2, f3]);
-
-      const hintFallback = partKey === 'cloze' ? exCurrent.clozeVi : exCurrent.openVi;
-
-      exTransState[partKey] = { loading: true, text: '', error: '', open: true };
-      render();
-      const quick = await fastTranslate(rawSentence, deck);
-      if (quick) {
-        exTransState[partKey] = { loading: false, text: quick, error: '', open: true };
-        render();
-        return;
-      }
-
-      if (!getProviderKey(geminiCfg.provider)) {
-        const offlineText = hintFallback
-          ? `${hintFallback} (Offline — gắn API AI để dịch sát từng chữ hơn)`
-          : buildOfflineSentenceTranslation(rawSentence, deck);
-        exTransState[partKey] = { loading: false, text: offlineText, error: '', open: true };
-        render();
-        return;
-      }
-
-      try {
-        const ko = isKorean(deck.lang);
-        const prompt = `Dịch tự nhiên, chính xác câu ${ko ? 'tiếng Hàn' : 'tiếng Anh'} sau sang tiếng Việt (giữ nguyên sắc thái, nếu có chỗ trống ___ thì dịch sát nghĩa chỗ trống đó). Chỉ trả về bản dịch tiếng Việt, không giải thích dài dòng:
-"${rawSentence}"`;
-        const translated = await callGeminiGenerate([{ text: prompt }], null, false, 512);
-        exTransState[partKey] = { loading: false, text: translated.replace(/^["']|["']$/g, '').trim(), error: '', open: true };
-      } catch (err) {
-        exTransState[partKey] = {
-          loading: false,
-          text: hintFallback || '',
-          error: err.message,
-          open: true
-        };
-      }
-      render();
     }
 
     // ================= DỊCH CÂU VÍ DỤ / CÂU HỘI THOẠI (dùng chung mọi nơi) =================
@@ -8392,7 +8197,8 @@ Chỉ trả về câu thoại của AI, không giải thích.`;
       }
 
       else if (activeTab === 'exercise') {
-        if (!exCurrent || exSource !== 'bank') { exSelectedIds = []; rebuildExercise(false); }
+        if (exSource !== 'bank') { exSelectedIds = []; rebuildExercise(); }
+        else if (!exCurrent) rebuildExercise();
         content = buildExerciseContent(deck, base, ko, allWords, false);
       }
 
