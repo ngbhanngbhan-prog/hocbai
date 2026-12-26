@@ -5381,7 +5381,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
     function rmRecords(deck) {
       const intervals = getRoadmapSettings(deck).intervals;
       return state.words.filter(w => w.deckId === deck.id && w.roadmapLearnedAt).map(w => ({
-        id: w.id, anchor: w.roadmapLearnedAt, step: rmStep(w), pinned: !!w.pinned, added: String(w.addedAt || ''),
+        id: w.id, anchor: w.roadmapLearnedAt, step: rmStep(w), pinned: !!w.pinned, weak: !!w.roadmapWeak, added: String(w.addedAt || ''),
         due: w.roadmapNextReviewAt || rmDueDate(w.roadmapLearnedAt, rmStep(w), intervals)
       }));
     }
@@ -5398,11 +5398,19 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       const recent = late.slice(late.length - Math.ceil(k / 2));
       return [...onTime, ...recent, ...late.slice(0, k - recent.length)].map(r => r.id);
     }
+    // Từ từng chưa thuộc đứng đầu và chiếm chỗ của từ khác trong hạn mức
+    function rmTakeWeakFirst(list, date, quota) {
+      if (!quota) return [];
+      const weak = list.filter(r => r.weak).map(r => r.id);
+      if (!weak.length) return rmTake(list, date, quota);
+      const room = Math.max(0, quota - weak.length);
+      return [...weak, ...rmTake(list.filter(r => !r.weak), date, room).slice(0, room)];
+    }
     function rmPick(records, date, cfg) {
       const due = records.filter(r => r.due <= date).sort(rmCmp);
       return {
-        practice: rmTake(due.filter(r => r.step === 0), date, cfg.testPerDay),
-        exercise: rmTake(due.filter(r => r.step === 1), date, cfg.exercisePerDay),
+        practice: rmTakeWeakFirst(due.filter(r => r.step === 0), date, cfg.testPerDay),
+        exercise: rmTakeWeakFirst(due.filter(r => r.step === 1), date, cfg.exercisePerDay),
         skim: due.filter(r => r.step >= 2).map(r => r.id)
       };
     }
@@ -5462,7 +5470,7 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       const byAdded = (a, b) => String(a.addedAt || '').localeCompare(String(b.addedAt || '')) || String(a.term || '').localeCompare(String(b.term || ''));
       const relearn = words.filter(w => !w.roadmapLearnedAt && w.roadmapLearnDueAt && w.roadmapLearnDueAt <= today)
         .sort((a, b) => String(a.roadmapLearnDueAt).localeCompare(String(b.roadmapLearnDueAt)) || byAdded(a, b)).map(w => w.id);
-      const fresh = words.filter(w => !w.roadmapLearnedAt && !w.roadmapLearnDueAt).sort(byAdded).slice(0, cfg.newPerDay).map(w => w.id);
+      const fresh = words.filter(w => !w.roadmapLearnedAt && !w.roadmapLearnDueAt).sort(byAdded).slice(0, Math.max(0, cfg.newPerDay - relearn.length)).map(w => w.id);
       const pick = rmPick(rmRecords(deck), today, cfg);
       deck.rmPlan = { date: today, new: [...relearn, ...fresh], practice: pick.practice, exercise: pick.exercise, skim: pick.skim };
       saveState();
@@ -5492,7 +5500,8 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
       for (let j = 1; j <= offset; j++) {
         const date = shiftRoadmapDate(today, j);
         const pick = rmPick([...recs.values()], date, cfg);
-        const newIds = pool.splice(0, cfg.newPerDay);
+        const back = words.filter(w => !w.roadmapLearnedAt && w.roadmapLearnDueAt && w.roadmapLearnDueAt <= date && !recs.has(w.id) && !inPlan.has(w.id)).map(w => w.id);
+        const newIds = [...back, ...pool.splice(0, Math.max(0, cfg.newPerDay - back.length))];
         out = { new: newIds, practice: pick.practice, exercise: pick.exercise, skim: pick.skim };
         if (j < offset) {
           [...pick.practice, ...pick.exercise, ...pick.skim].forEach(id => adv(recs.get(id), date));
@@ -5597,9 +5606,9 @@ ${batches[i] ? '\nVĂN BẢN CẦN LỌC:\n' + batches[i] : 'Đọc từ vựng 
         </div>
         <div><div class="text-sm font-semibold mb-2">Chọn ngày (ngày sau chỉ để xem trước)</div><div class="flex gap-2 overflow-x-auto pb-1">${dayButtons}</div></div>
         <div class="flex flex-wrap items-center justify-between gap-2"><div><div class="font-semibold text-[#e3e3e3]">Nhiệm vụ ngày ${fmtDateVN(data.targetDate)}</div><div class="text-[11px] text-[#9aa0a6]">${roadmapSelectedOffset === 0 ? 'Số từ của hôm nay được chốt cả ngày: làm xong thì ô nhiệm vụ tối màu, số không về 0.' : `Xem trước ${roadmapSelectedOffset} ngày (chỉ đọc, chưa làm được). Số từ có thể thay đổi theo kết quả các ngày trước.`}</div></div></div>
-        <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">${roadmapTaskCard('Lần 1 · Học từ', `${data.status.new.done}/${data.status.new.total} từ đã học · ${cfg.newPerDay} từ mới/ngày (từ làm sai được thêm vào)`, data.newWords, 'new', deck.id, data.targetDate, 'new', rmResume('new'), data.status.new, preview)}${roadmapTaskCard('Lần 2 · Kiểm tra', `${data.status.practice.done}/${data.status.practice.total} từ đã kiểm tra · hạn mức ${cfg.testPerDay} từ/ngày, từ đúng lịch lấy đủ`, data.practiceWords, 'practice', deck.id, data.targetDate, 'practice', rmResume('practice'), data.status.practice, preview)}${roadmapTaskCard('Lần 3 · Bài tập', `${data.status.exercise.done}/${data.status.exercise.total} từ đã làm · hạn mức ${cfg.exercisePerDay} từ/ngày`, data.exerciseWords, 'exercise', deck.id, data.targetDate, 'exercise', rmResume('exercise'), data.status.exercise, preview)}${roadmapTaskCard('Lần 4+ · Xem lại', `${data.status.skim.done}/${data.status.skim.total} từ đã xem · tất cả từ đến hạn, không giới hạn`, data.skimWords, 'skim', deck.id, data.targetDate, 'skim', rmResume('skim'), data.status.skim, preview)}</div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">${roadmapTaskCard('Lần 1 · Học từ', `${data.status.new.done}/${data.status.new.total} từ đã học · ${cfg.newPerDay} từ mới/ngày (từ chưa thuộc được ưu tiên)`, data.newWords, 'new', deck.id, data.targetDate, 'new', rmResume('new'), data.status.new, preview)}${roadmapTaskCard('Lần 2 · Kiểm tra', `${data.status.practice.done}/${data.status.practice.total} từ đã kiểm tra · hạn mức ${cfg.testPerDay} từ/ngày, từ đúng lịch lấy đủ`, data.practiceWords, 'practice', deck.id, data.targetDate, 'practice', rmResume('practice'), data.status.practice, preview)}${roadmapTaskCard('Lần 3 · Bài tập', `${data.status.exercise.done}/${data.status.exercise.total} từ đã làm · hạn mức ${cfg.exercisePerDay} từ/ngày`, data.exerciseWords, 'exercise', deck.id, data.targetDate, 'exercise', rmResume('exercise'), data.status.exercise, preview)}${roadmapTaskCard('Lần 4+ · Xem lại', `${data.status.skim.done}/${data.status.skim.total} từ đã xem · tất cả từ đến hạn, không giới hạn`, data.skimWords, 'skim', deck.id, data.targetDate, 'skim', rmResume('skim'), data.status.skim, preview)}</div>
         ${roadmapSelectedOffset === 0 ? rmScheduleHTML(deck) : ''}
-        <div class="rounded-xl bg-white/[0.035] border border-white/10 p-3 text-[11px] text-[#9aa0a6] leading-relaxed"><b class="text-[#d3d5d8]">Cách chạy:</b> chu kỳ ${cfg.intervals.join(' · ')} tính từ ngày học (ngày học là ngày 1): kiểm tra ở ngày ${cfg.intervals[1] ?? '?'}, bài tập ngày ${cfg.intervals[2] ?? '?'}, từ đó chỉ xem lại. Từ đúng lịch hôm nay luôn được lấy đủ, kể cả khi vượt hạn mức. Từ trễ lịch bù vào sau (một nửa mới trễ, một nửa nợ lâu nhất), nên có ngày số từ nhiều hơn hạn mức. Từ đạt từ 50% trở lên sang bước kế tiếp, dưới 50% quay lại Học từ ngay hôm đó.</div>
+        <div class="rounded-xl bg-white/[0.035] border border-white/10 p-3 text-[11px] text-[#9aa0a6] leading-relaxed"><b class="text-[#d3d5d8]">Cách chạy:</b> chu kỳ ${cfg.intervals.join(' · ')} tính từ ngày học (ngày học là ngày 1): kiểm tra ở ngày ${cfg.intervals[1] ?? '?'}, bài tập ngày ${cfg.intervals[2] ?? '?'}, từ đó chỉ xem lại. Từ đúng lịch hôm nay luôn được lấy đủ, kể cả khi vượt hạn mức. Từ trễ lịch bù vào sau (một nửa mới trễ, một nửa nợ lâu nhất), nên có ngày số từ nhiều hơn hạn mức. Từ đạt từ 50% trở lên sang bước kế tiếp, dưới 50% quay lại Học từ vào ngày mai, thế chỗ từ mới, và được ưu tiên ở các bước sau.</div>
       </div>`;
     }
     // ================= LƯU TIẾN ĐỘ HỌC / KIỂM TRA / NÓI (thoát ra vào lại vẫn làm tiếp) =================
@@ -6151,7 +6160,7 @@ Chỉ trả về JSON:
           const res = getRoadmapTestResults();
           let ok = 0, bad = 0;
           testQuestions.forEach(q => { if (rmOutcome(res[q.wordId]) === 'pass') ok++; else bad++; });
-          sum = `✓ ${ok} từ từ 50% trở lên → sang bước kế tiếp theo chu kỳ${bad ? `<br>↺ ${bad} từ dưới 50% → quay lại bước Học từ (thêm vào nhiệm vụ Học từ hôm nay)` : ''}`;
+          sum = `✓ ${ok} từ từ 50% trở lên → sang bước kế tiếp theo chu kỳ${bad ? `<br>↺ ${bad} từ dưới 50% → Học từ lại vào ngày mai, được ưu tiên trước từ mới` : ''}`;
         } else {
           sum = `Còn ${left} câu chưa kiểm tra đáp án.`;
         }
@@ -6186,7 +6195,7 @@ Chỉ trả về JSON:
           gradingHTML = `
             <div class="p-4 rounded-xl bg-black/35 border ${scoreBorder(sc.total)} space-y-3 text-sm">
               <div class="flex flex-wrap items-center gap-2">
-                ${scoreBadge('✍️ Viết', sc.write)}${scoreBadge('🌐 Dịch', sc.trans)}${scoreBadge('Tổng', sc.total)}
+                ${sc.key ? `<span class="px-2.5 py-1 rounded-lg border text-xs font-semibold ${sc.key.ok ? 'text-emerald-300 bg-emerald-500/15 border-emerald-400/40' : 'text-red-300 bg-red-500/15 border-red-400/40'}">🔑 ${escHtml(sc.key.term)}: ${sc.key.ok ? 'đúng' : 'sai'}</span>` : ''}${scoreBadge('✍️ Viết', sc.write)}${scoreBadge('🌐 Dịch', sc.trans)}${scoreBadge('Tổng', sc.total)}
               </div>
               ${sc.html ? `<div class="leading-relaxed flex flex-wrap gap-1.5">${sc.html}</div>` : ''}
               <div class="pt-2 border-t border-white/10 text-xs">
@@ -6196,8 +6205,11 @@ Chỉ trả về JSON:
                 ${trButton('test:' + testIndex + ':' + (q.wordId || q.fromWord || ''), q.target, q.wordId || q.fromWord || '', (q.wordId || q.fromWord) ? '' : q.vi, 'px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-200 border border-amber-400/30 hover:bg-amber-500/25 cursor-pointer', '🌐 Dịch câu')}
                 ${trBlock('test:' + testIndex + ':' + (q.wordId || q.fromWord || ''), 'text-amber-100/90 leading-relaxed')}
               </div>
-              <div class="text-[11px] text-[#9aa0a6]">🟢 trên 80% · 🟡 từ 50% (đạt) · 🔴 dưới 50% · Sai khoảng cách hoặc chính tả: tối đa 75%${noAudio ? ' · Phần Viết được bỏ qua vì bạn chọn không nghe' : ''}</div>
-              <button type="button" onclick="toggleTestOverride()" class="w-full px-3 py-2 rounded-xl border text-xs font-medium cursor-pointer ${sc.override ? 'bg-white/5 border-white/15 text-[#d3d5d8]' : 'bg-emerald-500/15 border-emerald-400/30 text-emerald-200 hover:bg-emerald-500/25'}">${sc.override ? '↩ Bỏ đánh dấu “đã đúng”' : '✅ Tôi đã trả lời đúng (tính 100%)'}</button>
+              <div class="text-[11px] text-[#9aa0a6]">🔑 Sai từ khóa = 0%, đúng từ khóa (chia đuôi khác vẫn tính) = ít nhất 50% · 🟢 trên 80% · 🟡 từ 50% (đạt) · 🔴 dưới 50% · Sai khoảng cách hoặc chính tả: tối đa 75%${noAudio ? ' · Phần Viết được bỏ qua vì bạn chọn không nghe' : ''}</div>
+              <div class="grid grid-cols-2 gap-2">
+                <button type="button" onclick="toggleTestOverride(true)" class="px-3 py-2 rounded-xl border text-xs font-medium cursor-pointer ${sc.override === true ? 'bg-emerald-500/40 border-emerald-300 text-white' : 'bg-emerald-500/15 border-emerald-400/30 text-emerald-200'}">${sc.override === true ? '↩ Bỏ đánh dấu đúng' : '✅ Tôi đã đúng (100%)'}</button>
+                <button type="button" onclick="toggleTestOverride('wrong')" class="px-3 py-2 rounded-xl border text-xs font-medium cursor-pointer ${sc.override === 'wrong' ? 'bg-red-500/40 border-red-300 text-white' : 'bg-red-500/15 border-red-400/30 text-red-200'}">${sc.override === 'wrong' ? '↩ Bỏ đánh dấu sai' : '❌ Tôi đã sai (0%)'}</button>
+              </div>
             </div>
           `;
         }
@@ -6539,6 +6551,7 @@ Chỉ trả về JSON:
             delete w.roadmapLastPracticeAt;
             delete w.roadmapLastSkimAt;
           } else {
+            if (category !== 'practice') delete w.roadmapWeak;
             const step = rmStep(w) + 1;
             w.roadmapStep = step;
             w.roadmapReviewStage = Math.min(step, intervals.length - 1);
@@ -6553,9 +6566,9 @@ Chỉ trả về JSON:
           delete w.roadmapLastSkimAt;
           delete w.roadmapStep;
           w.roadmapReviewStage = 0;
-          w.roadmapLearnDueAt = today;
+          w.roadmapLearnDueAt = shiftRoadmapDate(today, 1);
           w.roadmapLapses = (Number(w.roadmapLapses) || 0) + 1;
-          if (!plan.new.includes(id)) plan.new.push(id);
+          w.roadmapWeak = true;
         }
         w.updatedAt = now;
       });
@@ -6566,7 +6579,7 @@ Chỉ trả về JSON:
       let msg;
       if (category === 'new') msg = `Học từ: ${cnt.pass}/${total} từ đã học xong → sẽ kiểm tra theo chu kỳ${cnt.pending ? ` · ${cnt.pending} từ chưa tick vẫn nằm trong nhiệm vụ hôm nay` : ''}`;
       else if (category === 'skim') msg = `Xem lại: ${cnt.pass}/${total} từ đã ghi nhận${cnt.back ? ` · ${cnt.back} từ đang ghim quay lại Học từ` : ''}`;
-      else msg = `${category === 'practice' ? 'Kiểm tra' : 'Bài tập'}: ${cnt.pass}/${total} từ đạt (từ 50%)${cnt.back ? ` · ${cnt.back} từ dưới 50% đã thêm vào nhiệm vụ Học từ hôm nay` : ''}`;
+      else msg = `${category === 'practice' ? 'Kiểm tra' : 'Bài tập'}: ${cnt.pass}/${total} từ đạt (từ 50%)${cnt.back ? ` · ${cnt.back} từ dưới 50% sẽ học lại ngày mai` : ''}`;
       showToast(msg, cnt.back || cnt.pending ? 'info' : 'ok', 7000);
       if (deck.pledge && deck.pledge.on && !deck.pledge.unlockedAt && isPledgeUnlocked(deck)) {
         showToast('🎉 Hoàn thành bộ từ! Mật khẩu Cam kết học tập đã được mở khóa.', 'ok', 8000);
@@ -6717,7 +6730,7 @@ Chỉ trả về JSON:
       ).join('');
     }
     function resetRoadmapOfDeck(deck) {
-      const fields = ['roadmapLearnedAt', 'roadmapLearnDueAt', 'roadmapStep', 'roadmapReviewStage', 'roadmapNextReviewAt', 'roadmapLastPracticeAt', 'roadmapLastSkimAt', 'roadmapLapses', 'rmDone'];
+      const fields = ['roadmapLearnedAt', 'roadmapLearnDueAt', 'roadmapStep', 'roadmapReviewStage', 'roadmapNextReviewAt', 'roadmapLastPracticeAt', 'roadmapLastSkimAt', 'roadmapLapses', 'roadmapWeak', 'rmDone'];
       const now = Date.now();
       state.words.forEach(w => {
         if (w.deckId !== deck.id || !fields.some(f => f in w)) return;
@@ -7131,6 +7144,85 @@ Chỉ trả về JSON:
       }
       return q.vi || '';
     }
+    // ----- Chấm theo TỪ KHÓA: đúng gốc từ là được, khác đuôi / khác thì vẫn tính -----
+    const EN_IRREGULAR = ['be am is are was were been being','have has had having','do does did done doing','go goes went gone','get got gotten','make made','take took taken','come came','see saw seen','know knew known','give gave given','find found','think thought','tell told','become became','leave left','feel felt','bring brought','begin began begun','keep kept','hold held','write wrote written','stand stood','hear heard','let','mean meant','meet met','run ran','pay paid','sit sat','speak spoke spoken','lie lay lain','lead led','read','grow grew grown','lose lost','fall fell fallen','send sent','build built','understand understood','draw drew drawn','break broke broken','spend spent','rise rose risen','drive drove driven','buy bought','wear wore worn','choose chose chosen','seek sought','throw threw thrown','catch caught','deal dealt','win won','forget forgot forgotten','sell sold','fight fought','teach taught','eat ate eaten','sing sang sung','swim swam swum','sleep slept','fly flew flown','say said','put','set','cut','hit'].map(x => x.split(' '));
+    function enSame(word, user) {
+      if (word === user) return true;
+      const forms = [word + 's', word + 'es', word + 'ed', word + 'd', word + 'ing', word + 'er', word + 'est'];
+      const last = word.slice(-1);
+      if (last === 'e') forms.push(word.slice(0, -1) + 'ing');
+      if (word.endsWith('ie')) forms.push(word.slice(0, -2) + 'ying');
+      if (/[^aeiou]y$/.test(word)) ['ies', 'ied', 'ier', 'iest'].forEach(e => forms.push(word.slice(0, -1) + e));
+      if (/[^aeiou][aeiou][bdglmnprt]$/.test(word)) ['ed', 'ing', 'er', 'est'].forEach(e => forms.push(word + last + e));
+      return forms.includes(user) || EN_IRREGULAR.some(g => g[0] === word && g.includes(user));
+    }
+    function enHasKeyword(term, text) {
+      const clean = t => String(t || '').toLowerCase().replace(/[^a-z0-9'\s-]/g, ' ').split(/\s+/).filter(Boolean);
+      const want = clean(term.replace(/^to\s+/i, '').replace(/\b(sb|sth|someone|something)\b/gi, ' '));
+      const have = clean(text);
+      if (!want.length) return false;
+      return have.some((_, start) => {
+        let pos = start;
+        return want.every((w, i) => {
+          for (let gap = 0; gap <= (i ? 2 : 0); gap++) {
+            if (have[pos + gap] !== undefined && enSame(w, have[pos + gap])) { pos += gap + 1; return true; }
+          }
+          return false;
+        });
+      });
+    }
+    // So một âm tiết cuối của gốc từ với âm tiết người học viết (cho phép rút gọn, thêm patchim, bất quy tắc)
+    function koStemSyllable(stem, user) {
+      if (stem === user) return true;
+      const a = koSplit(stem), b = koSplit(user || '');
+      if (!a || !b || a[0] !== b[0]) return false;
+      const vowels = { 0: [0, 1], 4: [4, 5, 1], 8: [8, 9], 13: [13, 14], 18: [18, 4, 0], 20: [20, 6], 11: [11, 10] }[a[1]] || [a[1]];
+      if (!vowels.includes(b[1])) return false;
+      const finals = a[2] === 0 ? [0, 4, 8, 16, 17, 20]
+        : a[2] === 8 ? [8, 0, 4, 16, 17]                 // ㄹ rụng: 만들 → 만듭, 만드
+        : a[2] === 7 ? [7, 8]                             // ㄷ → ㄹ
+        : a[2] === 19 ? [19, 0, 4, 8, 20]                 // ㅅ rụng
+        : a[2] === 27 ? [27, 0, 4, 8, 16, 20]             // ㅎ rụng
+        : a[2] === 17 ? [17, 0]                           // ㅂ → 우
+        : [a[2]];
+      return finals.includes(b[2]);
+    }
+    function koHasKeyword(term, text) {
+      const tokens = String(text || '').normalize('NFC').replace(/[^가-힣a-zA-Z0-9\s]/g, ' ').split(/\s+/).filter(Boolean);
+      const raw = term.normalize('NFC').replace(/\s+/g, '');
+      const isPred = raw.length > 1 && raw.endsWith('다');
+      const stem = isPred ? raw.slice(0, -1) : raw;
+      const head = stem.slice(0, -1), tail = stem.slice(-1);
+      return tokens.some((_, i) => {
+        const joined = tokens.slice(i).join('');          // chỉ khớp từ đầu một cụm
+        if (!isPred) return joined.startsWith(stem);
+        const reu = tail === '르' && head;                  // 모르다 → 몰라
+        if (reu) {
+          const p = koSplit(head.slice(-1)), q = joined[head.length - 1], n = koSplit(joined[head.length] || '');
+          if (p && q === koJoin(p[0], p[1], 8) && joined.startsWith(head.slice(0, -1)) && n && n[0] === 5 && [0, 4].includes(n[1])) return true;
+        }
+        if (!joined.startsWith(head)) return false;
+        const got = joined[head.length];
+        if (!koStemSyllable(tail, got)) return false;
+        const a = koSplit(tail), b = koSplit(got || '');
+        // ㅂ bất quy tắc: phải có 우 / 워 / 와 ngay sau (춥다 → 추워)
+        if (a && b && a[2] === 17 && b[2] === 0) { const n = koSplit(joined[head.length + 1] || ''); return !!n && n[0] === 11 && [9, 13, 14].includes(n[1]); }
+        return true;
+      });
+    }
+    function testKeywordResult(q, ans) {
+      if (!(q.wordId || q.fromWord)) return null;
+      const term = String((q.keywordsTarget || [])[0] || '');
+      const viMode = q.dir === 'vi';
+      if (ans.noAudio && !viMode) return null;            // chỉ viết tiếng Việt thì không có từ khóa để soát
+      const text = viMode ? (ans.translation || '') : (ans.dictation || '');
+      const ko = HANGUL_RE.test(term);
+      const options = exCleanTerm(term).split(/[\/,;]/).map(x => x.trim()).filter(Boolean);
+      if (!options.length) return null;
+      const ok = options.some(t => ko ? koHasKeyword(t, text) : enHasKeyword(t, text))
+        || (!!dictNorm(text) && dictNorm(text) === dictNorm(q.target));
+      return { term, ok };
+    }
     function scoreTestAnswer(q, ans) {
       const viMode = q.dir === 'vi';
       let r;
@@ -7154,13 +7246,18 @@ Chỉ trả về JSON:
         }
         r = { write: d.pct, trans: t, total: Math.round((d.pct + t) / 2), html: d.html };
       }
+      // Từ khóa quyết định: sai = 0%, đúng = 50% cộng nửa điểm phần còn lại
+      const key = testKeywordResult(q, ans);
+      if (key) r = { ...r, total: key.ok ? 50 + Math.round(r.total / 2) : 0, key };
+      if (ans.override === 'wrong') return { ...r, total: 0, override: 'wrong' };
       if (ans.override) return { ...r, write: r.write === null ? null : 100, trans: 100, total: 100, override: true };
       return r;
     }
-    function toggleTestOverride() {
+    function toggleTestOverride(mark = true) {
       const ans = testAnswers[testIndex];
       if (!ans || !ans.checked) return;
-      ans.override = !ans.override;
+      ans.override = ans.override === mark ? false : mark;
+      if (testSource === 'bank' && testAnswers.every(a => a.checked)) finalizeTestScores();
       persistTestProgress();
       render();
     }
